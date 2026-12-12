@@ -7076,8 +7076,11 @@ impl<'a> GraphSink<'a> {
             requirement,
             buffer: Vec::new(),
             daily: aggregator::DailyFoldV2::default(),
-            sessions: matches!(requirement, GraphPricingRequirement::Submission)
-                .then(aggregator::SessionFoldV2::default),
+            sessions: matches!(
+                requirement,
+                GraphPricingRequirement::Submission | GraphPricingRequirement::LenientSourceOnly
+            )
+            .then(aggregator::SessionFoldV2::default),
             interner: sessionize::SpanInterner::default(),
             spans: Vec::new(),
             unpriced_usage: HashMap::new(),

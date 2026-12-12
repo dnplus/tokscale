@@ -8,7 +8,7 @@ use chrono::{DateTime, Datelike, Duration, Local, Utc};
 /// A timeout only ends the wait: a POST that changes server state (an OAuth
 /// refresh that rotates the refresh token, a Codex reset-credit redemption) may
 /// still have been applied when the client gives up.
-pub(super) fn http_client() -> Result<reqwest::Client> {
+pub fn http_client() -> Result<reqwest::Client> {
     http_client_with_timeout(std::time::Duration::from_secs(30))
 }
 
@@ -166,7 +166,7 @@ impl std::fmt::Debug for KeychainLookup {
 
 /// One `security` invocation, reduced to what classification needs.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) struct SecurityRun {
+pub struct SecurityRun {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -183,7 +183,7 @@ pub(super) struct SecurityRun {
 /// shown a warning about it. Exit 0 with a payload that is not UTF-8 also
 /// proves the item exists, so it is `Unreadable` rather than `Missing`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn classify_keychain_lookup(
+pub fn classify_keychain_lookup(
     read: std::io::Result<SecurityRun>,
     probe: impl FnOnce() -> std::io::Result<SecurityRun>,
 ) -> KeychainLookup {
@@ -220,7 +220,7 @@ pub fn keychain_lookup(service: &str) -> KeychainLookup {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn keychain_lookup_macos(service: &str, account: Option<&str>) -> KeychainLookup {
+pub fn keychain_lookup_macos(service: &str, account: Option<&str>) -> KeychainLookup {
     let security = |args: &[&str]| {
         std::process::Command::new("security")
             .args(args)
@@ -246,7 +246,7 @@ pub(super) fn keychain_lookup_macos(service: &str, account: Option<&str>) -> Key
 /// matching, so a target that is one character short simply reports
 /// `ERROR_NOT_FOUND`.
 #[cfg(target_os = "windows")]
-pub(super) fn read_wincred(target: &str) -> Result<String> {
+pub fn read_wincred(target: &str) -> Result<String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CRED_TYPE_GENERIC};
