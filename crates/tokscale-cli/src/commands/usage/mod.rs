@@ -7,6 +7,8 @@ pub mod codex;
 mod colab;
 mod copilot;
 mod cursor;
+mod devin;
+mod factory;
 mod grok;
 pub mod helpers;
 mod kimi;
@@ -170,6 +172,7 @@ pub enum UsageFetchDiagnosticKind {
     FetchFailed,
     ImportCurrentLoginFailed,
     ProviderPanicked,
+    PartialUsage,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -182,6 +185,10 @@ pub enum UsageFetchDiagnosticSeverity {
 }
 
 impl UsageFetchDiagnostic {
+    pub(crate) fn is_issue(&self) -> bool {
+        self.kind != UsageFetchDiagnosticKind::PartialUsage
+    }
+
     pub fn new(
         provider: impl Into<String>,
         account: Option<UsageAccount>,
@@ -491,13 +498,25 @@ fn usage_providers(codex_fetch: Fetch) -> Vec<UsageProvider> {
             "copilot",
             "Copilot",
             copilot::has_credentials,
-            Fetch::Single(copilot::fetch),
+            Fetch::Report(|| Ok(copilot::fetch_report())),
         ),
         (
             "cursor",
             "Cursor",
             cursor::has_credentials,
             Fetch::Single(cursor::fetch),
+        ),
+        (
+            "devin",
+            "Devin",
+            devin::has_credentials,
+            Fetch::Single(devin::fetch),
+        ),
+        (
+            "factory",
+            "Factory",
+            factory::has_credentials,
+            Fetch::Single(factory::fetch),
         ),
         (
             "grok-bot",
@@ -855,6 +874,10 @@ pub fn run(json: bool, json_report: bool, _light: bool, debug: bool) -> Result<(
     // so they don't silently vanish from the output. One concise line per
     // failing provider, on stderr to keep stdout clean.
     for diagnostic in &report.diagnostics {
+        if diagnostic.kind == UsageFetchDiagnosticKind::PartialUsage {
+            eprintln!("{}: {}", diagnostic.display_name(), diagnostic.message);
+            continue;
+        }
         let disposition = diagnostic_disposition(&report, diagnostic);
         eprintln!(
             "{}: {} — {}",

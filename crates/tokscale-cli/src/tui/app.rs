@@ -25,7 +25,7 @@ use super::data::{
 use super::glyph_probe::AmbientWidth;
 use super::i18n::{format_count, tr, MessageKey, TuiLanguage};
 use super::privacy::looks_like_email;
-use super::settings::Settings;
+use super::settings::{CacheMetric, Settings};
 use super::themes::{terminal_prefers_light, Theme, ThemeName};
 use super::ui::dialog::{ClientPickerDialog, ConfirmDialog, DialogStack, LanguagePickerDialog};
 use super::ui::widgets::{get_model_color, get_provider_from_model, get_provider_shade};
@@ -225,7 +225,6 @@ pub enum ClickAction {
     CodexUseAccount { account_id: String },
     CodexRemoveAccount { account_id: String },
     CodexResetAccount { account_id: String },
-    AntigravityLinkHook,
 }
 
 fn codex_reset_outcome_label(
@@ -382,6 +381,9 @@ pub struct App {
     pub source_cache_persisting: bool,
 
     pub needs_reload: bool,
+    /// When set, the event loop clears the terminal buffer before the next
+    /// draw so diff-based rendering repaints every cell cleanly.
+    pub needs_redraw: bool,
 
     pub dialog_stack: DialogStack,
 
@@ -402,8 +404,6 @@ pub struct App {
     confirmed_codex_use_account_id: Rc<RefCell<Option<String>>>,
     confirmed_codex_remove_account_id: Rc<RefCell<Option<String>>>,
     confirmed_codex_reset_account_id: Rc<RefCell<Option<String>>>,
-    confirmed_antigravity_hook: Rc<RefCell<Option<String>>>,
-    antigravity_hook_registered: bool,
     pub hide_usage_emails: bool,
     pub codex_login_lines: Vec<String>,
     pub(crate) codex_login_outcome: Option<CodexLoginOutcome>,
@@ -510,7 +510,6 @@ impl App {
         let confirmed_codex_use_account_id = Rc::new(RefCell::new(None));
         let confirmed_codex_remove_account_id = Rc::new(RefCell::new(None));
         let confirmed_codex_reset_account_id = Rc::new(RefCell::new(None));
-        let confirmed_antigravity_hook = Rc::new(RefCell::new(None));
         let requested_tab = config.initial_tab.unwrap_or(Tab::Overview);
         let current_tab = if Self::tab_visible(&settings, requested_tab) {
             requested_tab
@@ -566,6 +565,7 @@ impl App {
             background_loading: false,
             source_cache_persisting: false,
             needs_reload: false,
+            needs_redraw: false,
             dialog_stack,
             dialog_needs_reload,
             dialog_language_selected,
@@ -587,9 +587,6 @@ impl App {
             confirmed_codex_use_account_id,
             confirmed_codex_remove_account_id,
             confirmed_codex_reset_account_id,
-            confirmed_antigravity_hook,
-            antigravity_hook_registered:
-                crate::commands::usage::antigravity::is_antigravity_hook_registered(),
             hide_usage_emails: true,
             codex_login_lines: Vec::new(),
             codex_login_outcome: None,
@@ -629,6 +626,7 @@ impl App {
         self.data = data;
         self.data_version = self.data_version.saturating_add(1);
         self.last_refresh = Instant::now();
+        self.needs_redraw = true;
         self.build_model_shade_map();
         self.minutely_sort_cache.borrow_mut().take();
 
@@ -745,6 +743,7 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
+                    self.needs_redraw = true;
                     self.subscription_usage = report.outputs;
                     self.usage_fetch_diagnostics = report.diagnostics;
                     if !self.subscription_usage.is_empty() {
@@ -766,6 +765,7 @@ impl App {
                     let preserve_status = self.usage_fetch_preserve_status;
                     self.usage_fetch_preserve_status = false;
                     self.usage_rx = None;
+                    self.needs_redraw = true;
                     if !preserve_status {
                         self.status_message = Some("Usage fetch failed".into());
                         self.status_message_time = Some(std::time::Instant::now());
@@ -907,10 +907,18 @@ impl App {
             return true;
         }
 
+        if matches!(code, KeyCode::Char('l') | KeyCode::Char('L'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            self.needs_redraw = true;
+            return false;
+        }
+
         if self.dialog_stack.is_active() {
-            self.dialog_stack.handle_key(key.code);
+            if let Some(metric) = self.dialog_stack.handle_key(key.code) {
+                self.set_cache_metric(metric);
+            }
             self.consume_confirmed_codex_account_action();
-            self.consume_confirmed_antigravity_hook_action();
             self.apply_pending_language_change();
             return false;
         }
@@ -979,6 +987,9 @@ impl App {
             KeyCode::Char('j') => {
                 self.jump_to_today();
             }
+            KeyCode::Char('%') => {
+                self.set_cache_metric(self.settings.cache_metric.toggled());
+            }
             KeyCode::Char('p') => {
                 self.cycle_theme();
             }
@@ -989,6 +1000,7 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.last_auto_refresh = Instant::now();
+                self.needs_redraw = true;
                 if self.current_tab == Tab::Usage {
                     self.refresh_usage();
                 } else if self.background_loading || self.source_cache_persisting {
@@ -1180,8 +1192,15 @@ impl App {
         self.usage_rx.is_some()
     }
 
+    pub(super) fn usage_issue_count(&self) -> usize {
+        self.usage_fetch_diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.is_issue())
+            .count()
+    }
+
     fn usage_loaded_status(&self) -> String {
-        match self.usage_fetch_diagnostics.len() {
+        match self.usage_issue_count() {
             0 => "Usage data loaded".to_string(),
             1 => "Usage data loaded with 1 issue".to_string(),
             count => format!("Usage data loaded with {count} issues"),
@@ -1189,7 +1208,7 @@ impl App {
     }
 
     fn usage_empty_status(&self) -> String {
-        if self.usage_fetch_diagnostics.is_empty() {
+        if self.usage_issue_count() == 0 {
             "No usage data available".to_string()
         } else {
             format!("Usage fetch failed: {}", self.usage_diagnostic_summary())
@@ -1200,6 +1219,7 @@ impl App {
         let mut names = self
             .usage_fetch_diagnostics
             .iter()
+            .filter(|diagnostic| diagnostic.is_issue())
             .map(|diagnostic| diagnostic.display_name())
             .collect::<Vec<_>>();
         names.sort();
@@ -1344,9 +1364,6 @@ impl App {
             ClickAction::CodexResetAccount { account_id } => {
                 self.confirm_codex_rate_limit_reset(&account_id);
             }
-            ClickAction::AntigravityLinkHook => {
-                self.confirm_antigravity_hook_registration();
-            }
         }
     }
 
@@ -1461,48 +1478,6 @@ impl App {
         let account_id = self.confirmed_codex_reset_account_id.borrow_mut().take();
         if let Some(account_id) = account_id {
             self.reset_codex_rate_limits(&account_id);
-        }
-    }
-
-    pub fn is_antigravity_hook_registered(&self) -> bool {
-        self.antigravity_hook_registered
-    }
-
-    pub fn refresh_antigravity_hook_registered(&mut self) {
-        self.antigravity_hook_registered =
-            crate::commands::usage::antigravity::is_antigravity_hook_registered();
-    }
-
-    pub fn confirm_antigravity_hook_registration(&mut self) {
-        if self.is_antigravity_hook_registered() {
-            self.set_status("Antigravity CLI sync hook is already installed");
-            return;
-        }
-        let target_path = crate::commands::usage::antigravity::global_hooks_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.gemini/config/hooks.json".to_string());
-        let dialog = ConfirmDialog::antigravity_hook(
-            target_path,
-            self.confirmed_antigravity_hook.clone(),
-            self.settings.tui_language,
-        );
-        self.dialog_stack.show(Box::new(dialog));
-        self.set_status("Confirm Antigravity hook registration");
-    }
-
-    fn consume_confirmed_antigravity_hook_action(&mut self) {
-        let confirmed = self.confirmed_antigravity_hook.borrow_mut().take();
-        if confirmed.is_some() {
-            match crate::commands::usage::antigravity::register_antigravity_hook() {
-                Ok(path) => {
-                    self.antigravity_hook_registered = true;
-                    self.set_status(&format!("Registered hook in {}", path.display()));
-                    self.refresh_usage();
-                }
-                Err(e) => {
-                    self.set_status(&format!("Failed to register hook: {e}"));
-                }
-            }
         }
     }
 
@@ -1754,7 +1729,6 @@ impl App {
         if self.dialog_stack.is_active() {
             self.dialog_stack.handle_mouse(event);
             self.consume_confirmed_codex_account_action();
-            self.consume_confirmed_antigravity_hook_action();
             return;
         }
 
@@ -1862,9 +1836,6 @@ impl App {
         self.persist_current_sort();
 
         self.current_tab = target;
-        if target == Tab::Usage {
-            self.refresh_antigravity_hook_registered();
-        }
         if target != Tab::Daily {
             self.selected_daily_detail_date = None;
         }
@@ -2152,6 +2123,17 @@ impl App {
             self.set_status(&format!("Theme: {}", new_theme.as_str()));
         }
     }
+
+    fn set_cache_metric(&mut self, metric: CacheMetric) {
+        self.settings.cache_metric = metric;
+        let label = metric.label(self.settings.tui_language);
+        if let Err(e) = Settings::update_and_save("cacheMetric", metric) {
+            self.set_status(&format!("{label} (save failed: {e})"));
+        } else {
+            self.set_status(label);
+        }
+    }
+
     fn toggle_light_mode(&mut self) {
         let light_mode = !self.theme.is_light();
         self.settings.tui_light_mode = Some(light_mode);
@@ -2397,7 +2379,11 @@ impl App {
         };
 
         if let Some(session) = selected_session {
-            let dialog = SessionDetailDialog::new(session, self.settings.tui_language);
+            let dialog = SessionDetailDialog::new(
+                session,
+                self.settings.tui_language,
+                self.settings.cache_metric,
+            );
             self.dialog_stack.show(Box::new(dialog));
         }
     }
@@ -3695,6 +3681,7 @@ mod tests {
                 cache_read: 5,
                 cache_write: 0,
                 reasoning: 0,
+                cache_hit_rate_incomplete: false,
             };
             total_tokens.input = total_tokens.input.saturating_add(tokens.input);
             total_tokens.output = total_tokens.output.saturating_add(tokens.output);
@@ -3744,6 +3731,7 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                cache_hit_rate_incomplete: false,
             },
             cost,
             clients: BTreeSet::new(),
@@ -3860,6 +3848,7 @@ mod tests {
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
+                cache_hit_rate_incomplete: false,
             },
             cost,
             message_count: 1,
@@ -4210,6 +4199,7 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
+                    cache_hit_rate_incomplete: false,
                 },
                 cost: 3.0,
                 message_count: 1,
@@ -4223,6 +4213,7 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
+                    cache_hit_rate_incomplete: false,
                 },
                 cost: 7.0,
                 message_count: 2,
@@ -4249,6 +4240,7 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
+                    cache_hit_rate_incomplete: false,
                 },
                 cost: 1.0,
                 message_count: 1,
@@ -4262,6 +4254,7 @@ mod tests {
                     cache_read: 0,
                     cache_write: 0,
                     reasoning: 0,
+                    cache_hit_rate_incomplete: false,
                 },
                 cost: 5.0,
                 message_count: 1,
@@ -4974,6 +4967,11 @@ mod tests {
         };
         let cases = [
             (
+                key(KeyCode::Char('%')),
+                "cacheMetric",
+                serde_json::json!("hitRate"),
+            ),
+            (
                 key(KeyCode::Char('p')),
                 "colorPalette",
                 serde_json::json!(initial.theme_name().next().as_str()),
@@ -5065,6 +5063,34 @@ mod tests {
                 .unwrap()
                 .contains("save failed"));
         }
+    }
+
+    #[test]
+    fn percent_switches_cache_metric_in_tables_and_session_details() {
+        if !settings_test_runs_in_child(
+            "percent_switches_cache_metric_in_tables_and_session_details",
+        ) {
+            return;
+        }
+        let mut app = make_app();
+        app.current_tab = Tab::Sessions;
+        app.data
+            .sessions
+            .push(SessionUsage::new("codex", "cached-session"));
+        app.handle_key_event(key_with_mod(KeyCode::Char('%'), KeyModifiers::SHIFT));
+        assert_eq!(make_app().settings.cache_metric, CacheMetric::HitRate);
+
+        app.handle_key_event(key(KeyCode::Char('s')));
+        app.handle_key_event(key(KeyCode::Char('%')));
+        assert_eq!(app.settings.cache_metric, CacheMetric::HitRate);
+        app.handle_key_event(key(KeyCode::Esc));
+
+        app.handle_key_event(key(KeyCode::Enter));
+        assert!(app.dialog_stack.is_active());
+        app.handle_key_event(key(KeyCode::Char('%')));
+        assert!(app.dialog_stack.is_active());
+        assert_eq!(app.settings.cache_metric, CacheMetric::Multiplier);
+        assert_eq!(make_app().settings.cache_metric, CacheMetric::Multiplier);
     }
 
     #[test]
@@ -5319,6 +5345,29 @@ mod tests {
             app.status_message.as_deref(),
             Some("Usage data loaded with 1 issue")
         );
+    }
+
+    #[test]
+    fn usage_partial_coverage_stays_in_details_without_counting_as_an_issue() {
+        use crate::commands::usage::{UsageFetchDiagnosticKind, UsageFetchDiagnosticSeverity};
+
+        let mut app = make_app();
+        app.usage_fetch_diagnostics
+            .push(UsageFetchDiagnostic::with_kind(
+                "Copilot",
+                None,
+                UsageFetchDiagnosticKind::PartialUsage,
+                UsageFetchDiagnosticSeverity::Info,
+                "AI Credits are unavailable.",
+            ));
+        assert_eq!(app.usage_loaded_status(), "Usage data loaded");
+        assert_eq!(app.usage_empty_status(), "No usage data available");
+
+        app.usage_fetch_diagnostics
+            .push(UsageFetchDiagnostic::new("Codex", None, "fetch failed"));
+        assert_eq!(app.usage_loaded_status(), "Usage data loaded with 1 issue");
+        assert_eq!(app.usage_empty_status(), "Usage fetch failed: Codex");
+        assert_eq!(app.usage_fetch_diagnostics.len(), 2);
     }
 
     #[test]
@@ -6445,5 +6494,52 @@ mod tests {
         // Press 'i' to close it (hotkey dismiss)
         app.handle_key_event(key(KeyCode::Char('i')));
         assert!(!app.dialog_stack.is_active());
+    }
+
+    #[test]
+    fn test_ctrl_l_requests_full_redraw_without_toggling_light_mode() {
+        let mut app = make_app();
+        let initial_light_mode = app.theme.is_light();
+        assert!(!app.needs_redraw);
+
+        let quit = app.handle_key_event(key_with_mod(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert!(!quit);
+        assert!(app.needs_redraw);
+        assert_eq!(app.theme.is_light(), initial_light_mode);
+
+        // Works even while a dialog is open
+        app.needs_redraw = false;
+        app.handle_key_event(key(KeyCode::Char('k')));
+        assert!(app.dialog_stack.is_active());
+        app.handle_key_event(key_with_mod(KeyCode::Char('L'), KeyModifiers::CONTROL));
+        assert!(app.needs_redraw);
+        assert!(app.dialog_stack.is_active());
+    }
+
+    #[test]
+    fn test_update_data_and_manual_refresh_request_full_redraw() {
+        let mut app = make_app();
+        assert!(!app.needs_redraw);
+
+        app.update_data(UsageData::default());
+        assert!(app.needs_redraw);
+
+        app.needs_redraw = false;
+        app.handle_key_event(key(KeyCode::Char('r')));
+        assert!(app.needs_redraw);
+    }
+
+    #[test]
+    fn test_usage_background_fetch_completion_requests_full_redraw() {
+        let mut app = make_app();
+        app.needs_redraw = false;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.usage_rx = Some(rx);
+        tx.send(crate::commands::usage::UsageFetchReport::default())
+            .unwrap();
+
+        app.on_tick();
+        assert!(app.needs_redraw);
+        assert!(app.usage_rx.is_none());
     }
 }

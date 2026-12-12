@@ -44,6 +44,8 @@ export const SUPPORTED_CLIENT_TYPES = [
   "workbuddy",
   "devin-cli",
   "devin-desktop",
+  "devin-cloud",
+  "factory-cloud",
   "senpi",
   "augment",
   "kimchi",
@@ -64,6 +66,8 @@ export const SUPPORTED_CLIENT_TYPES = [
   "bb",
   "qoder",
   "capy",
+  "raven",
+  "empryo",
 ] as const;
 
 export type CcMirrorClientType = `cc-mirror/${string}`;

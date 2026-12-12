@@ -32,6 +32,13 @@ export const users = pgTable(
     githubId: integer("github_id").notNull().unique(),
     username: varchar("username", { length: 39 }).notNull().unique(),
     displayName: varchar("display_name", { length: 255 }),
+    /**
+     * When true, `display_name` was explicitly set by the user in Settings and
+     * must not be overwritten by GitHub OAuth logins or profile syncs until
+     * cleared. Intentionally unindexed — only read on already-indexed user
+     * lookups during auth/sync and settings updates.
+     */
+    displayNameCustom: boolean("display_name_custom").notNull().default(false),
     avatarUrl: text("avatar_url"),
     email: varchar("email", { length: 255 }),
     /**
@@ -73,12 +80,47 @@ export const usersRelations = relations(users, ({ many }) => ({
   apiTokens: many(apiTokens),
   submissions: many(submissions),
   submittedDevices: many(submittedDevices),
+  previousUsernames: many(userPreviousUsernames),
   groupMemberships: many(groupMembers, { relationName: "memberUser" }),
   createdGroups: many(groups, { relationName: "groupCreator" }),
   createdGroupInvites: many(groupInvites, { relationName: "groupInviteCreator" }),
   moderationActionsReceived: many(moderationActions, { relationName: "moderationTarget" }),
   moderationActionsTaken: many(moderationActions, { relationName: "moderationActor" }),
 }));
+
+// ============================================================================
+// USER PREVIOUS USERNAMES
+// ============================================================================
+export const userPreviousUsernames = pgTable(
+  "user_previous_usernames",
+  {
+    usernameLower: varchar("username_lower", { length: 39 }).primaryKey(),
+    username: varchar("username", { length: 39 }).notNull(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    changedAt: timestamp("changed_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_user_previous_usernames_user_id").on(table.userId),
+    check(
+      "user_previous_usernames_lower_check",
+      sql`${table.usernameLower} = lower(${table.username})`
+    ),
+  ]
+);
+
+export const userPreviousUsernamesRelations = relations(
+  userPreviousUsernames,
+  ({ one }) => ({
+    user: one(users, {
+      fields: [userPreviousUsernames.userId],
+      references: [users.id],
+    }),
+  })
+);
 
 // ============================================================================
 // SESSIONS
@@ -262,7 +304,47 @@ export const submissionsRelations = relations(submissions, ({ one, many }) => ({
     references: [users.id],
   }),
   dailyBreakdown: many(dailyBreakdown),
+  dailyCounts: many(submissionDailyCounts),
 }));
+
+// ============================================================================
+// SUBMISSION DAILY COUNTS
+// ============================================================================
+/**
+ * Per-UTC-day count of accepted `POST /api/submit` calls for a user's
+ * submission row. `submissions.submit_count` only tracks the lifetime total,
+ * so this table enables period-scoped submission counts (e.g. `this-month`,
+ * `last-month`, `30d`, `7d`) going forward.
+ *
+ * Rows cascade-delete when the parent `submissions` row is deleted (account
+ * deletion or "delete submitted data").
+ */
+export const submissionDailyCounts = pgTable(
+  "submission_daily_counts",
+  {
+    submissionId: uuid("submission_id")
+      .notNull()
+      .references(() => submissions.id, { onDelete: "cascade" }),
+    /** UTC calendar day (`YYYY-MM-DD`) the submit request was accepted on. */
+    date: date("date").notNull(),
+    /** Number of accepted submissions recorded on this UTC day. */
+    submitCount: integer("submit_count").notNull().default(1),
+  },
+  (table) => [
+    primaryKey({ columns: [table.submissionId, table.date] }),
+    check("submission_daily_counts_positive", sql`${table.submitCount} > 0`),
+  ]
+);
+
+export const submissionDailyCountsRelations = relations(
+  submissionDailyCounts,
+  ({ one }) => ({
+    submission: one(submissions, {
+      fields: [submissionDailyCounts.submissionId],
+      references: [submissions.id],
+    }),
+  })
+);
 
 // ============================================================================
 // SUBMITTED DEVICES
@@ -882,6 +964,8 @@ export type DeviceCode = typeof deviceCodes.$inferSelect;
 export type NewDeviceCode = typeof deviceCodes.$inferInsert;
 export type Submission = typeof submissions.$inferSelect;
 export type NewSubmission = typeof submissions.$inferInsert;
+export type SubmissionDailyCount = typeof submissionDailyCounts.$inferSelect;
+export type NewSubmissionDailyCount = typeof submissionDailyCounts.$inferInsert;
 export type SubmittedDevice = typeof submittedDevices.$inferSelect;
 export type NewSubmittedDevice = typeof submittedDevices.$inferInsert;
 export type DailyBreakdown = typeof dailyBreakdown.$inferSelect;

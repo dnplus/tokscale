@@ -73,6 +73,8 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   workbuddy: "WorkBuddy",
   "devin-cli": "Devin CLI",
   "devin-desktop": "Devin Desktop",
+  "devin-cloud": "Devin Cloud",
+  "factory-cloud": "Factory Cloud",
   senpi: "Senpi (OmO Native)",
   augment: "Augment Code",
   kimchi: "Kimchi",
@@ -92,6 +94,8 @@ export const SOURCE_DISPLAY_NAMES: Record<ClientType, string> = {
   bb: "BB",
   qoder: "Qoder",
   capy: "Capy",
+  raven: "Raven",
+  empryo: "Empryo",
 };
 
 // Client logos from GitHub CDN (public repo)
@@ -148,6 +152,8 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
     "https://static.workbuddy.cn/web/agents/008054d6beaaf4a83e2d049e982e1244560726dc/assets/share-logo.png",
   "devin-cli": `${GITHUB_CDN_BASE}/client-devin.jpg`,
   "devin-desktop": `${GITHUB_CDN_BASE}/client-devin.jpg`,
+  "devin-cloud": `${GITHUB_CDN_BASE}/client-devin.jpg`,
+  "factory-cloud": `${GITHUB_CDN_BASE}/client-droid.png`,
   senpi: `${GITHUB_CDN_BASE}/client-senpi.png`,
   augment: "https://github.com/augmentcode.png",
   kimchi: "https://github.com/getkimchi.png",
@@ -168,6 +174,8 @@ export const SOURCE_LOGOS: Record<ClientType, string> = {
   bb: "https://github.com/get-bb.png",
   qoder: "https://github.com/alibaba.png",
   capy: `${GITHUB_CDN_BASE}/client-capy.png`,
+  raven: "/assets/v2/agents/raven.png",
+  empryo: `${GITHUB_CDN_BASE}/client-empryo.png`,
 };
 
 export const SOURCE_COLORS: Record<ClientType, string> = {
@@ -217,6 +225,8 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   workbuddy: "#2563EB",
   "devin-cli": "#334155",
   "devin-desktop": "#334155",
+  "devin-cloud": "#334155",
+  "factory-cloud": "#1F1D1C",
   senpi: "#2F6F63",
   augment: "#9333EA",
   kimchi: "#14B8A6",
@@ -236,6 +246,9 @@ export const SOURCE_COLORS: Record<ClientType, string> = {
   bb: "#4F46E5",
   qoder: "#FF4D00",
   capy: "#B07C4F",
+  raven: "#6366F1",
+  // Empryo's brand pigment: a green that stays legible on both paper themes.
+  empryo: "#1ACB1A",
 };
 
 // Derived values

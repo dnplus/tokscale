@@ -6,8 +6,10 @@ mod client_diagnostics;
 mod commands;
 mod cursor;
 mod device;
+mod devin_cloud;
 mod embedded_quota;
 mod extra_targets;
+mod factory_cloud;
 mod hindsight;
 mod paths;
 mod process_liveness;
@@ -115,7 +117,11 @@ struct Cli {
     )]
     merge_worktrees: bool,
 
-    #[arg(long, help = "Disable spinner (for AI agents and scripts)")]
+    #[arg(
+        long,
+        global = true,
+        help = "Disable spinner (for AI agents and scripts)"
+    )]
     no_spinner: bool,
 }
 
@@ -324,7 +330,10 @@ enum Commands {
         #[command(flatten)]
         date: DateRangeFlags,
     },
-    #[command(about = "Submit usage data to the Tokscale social platform")]
+    #[command(
+        about = "Submit usage data to the Tokscale social platform",
+        after_help = "Devin Cloud and Factory Cloud require explicit --client selection. For personal Devin Cloud usage, first run `tokscale devin-cloud login --user <email>`."
+    )]
     Submit {
         #[command(flatten)]
         clients: ClientFlags,
@@ -365,7 +374,11 @@ enum Commands {
     Headless {
         #[arg(help = "Source CLI ('codex' or 'mcode')")]
         source: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            help = "Arguments passed to the source CLI; put -- before a leading flag both Tokscale and the source accept"
+        )]
         args: Vec<String>,
         #[arg(long, help = "Override output format (json or jsonl)")]
         format: Option<String>,
@@ -445,6 +458,16 @@ enum Commands {
         #[command(subcommand)]
         subcommand: CapySubcommand,
     },
+    #[command(about = "Devin Cloud usage integration commands")]
+    DevinCloud {
+        #[command(subcommand)]
+        subcommand: DevinCloudSubcommand,
+    },
+    #[command(about = "Factory Cloud usage integration commands")]
+    FactoryCloud {
+        #[command(subcommand)]
+        subcommand: FactoryCloudSubcommand,
+    },
     #[command(about = "Hindsight memory backend integration commands")]
     Hindsight {
         #[command(subcommand)]
@@ -463,6 +486,20 @@ enum Commands {
         #[command(flatten)]
         date: DateRangeFlags,
         #[arg(long, help = "Disable spinner")]
+        no_spinner: bool,
+    },
+    #[command(about = "List sessions with project, models, tokens, cost and activity window")]
+    Sessions {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[command(flatten)]
+        clients: ClientFlags,
+        #[command(flatten)]
+        date: DateRangeFlags,
+        #[arg(
+            long,
+            help = "Accepted for compatibility; this command never shows a spinner"
+        )]
         no_spinner: bool,
     },
     #[command(about = "Warm TUI cache in background (internal)", hide = true)]
@@ -737,6 +774,64 @@ enum CapySubcommand {
 }
 
 #[derive(Subcommand)]
+enum DevinCloudSubcommand {
+    #[command(about = "Save a Devin service-user API key from DEVIN_API_KEY or a hidden prompt")]
+    Login {
+        #[arg(
+            long = "user",
+            help = "Only count this member's usage (Devin user id or email); repeatable"
+        )]
+        users: Vec<String>,
+    },
+    #[command(about = "Remove the saved Devin Cloud API key")]
+    Logout {
+        #[arg(long, help = "Also delete cached Devin Cloud usage")]
+        purge_cache: bool,
+    },
+    #[command(about = "Show Devin Cloud sync status")]
+    Status {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Sync Devin Cloud usage into the local cache")]
+    Sync {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Refetch the full available history instead of the rolling refresh window"
+        )]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FactoryCloudSubcommand {
+    #[command(about = "Save a Factory API key for BYOK Analytics usage sync")]
+    Login {},
+    #[command(about = "Remove the saved Factory Cloud API key")]
+    Logout {
+        #[arg(long, help = "Also delete cached Factory Cloud usage")]
+        purge_cache: bool,
+    },
+    #[command(about = "Show Factory Cloud sync status")]
+    Status {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    #[command(about = "Sync Factory Cloud usage into the local cache")]
+    Sync {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[arg(
+            long,
+            help = "Refetch the full available history instead of the rolling refresh window"
+        )]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum HindsightSubcommand {
     #[command(about = "Sync Hindsight LLM request logs into local ledger cache")]
     Sync {
@@ -764,7 +859,8 @@ fn validate_offline_command(command: Option<&Commands>) -> Result<()> {
     match command {
         None | Some(Commands::Models { .. } | Commands::Monthly { .. }
             | Commands::Hourly { .. } | Commands::Clients { .. } | Commands::Graph { .. }
-            | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::WarmTuiCache
+            | Commands::Tui { .. } | Commands::TimeMetrics { .. } | Commands::Sessions { .. }
+            | Commands::WarmTuiCache
             | Commands::Wrapped { .. } | Commands::Config { .. }) => Ok(()),
         Some(Commands::Pricing { model_id, .. }) if !model_id.eq_ignore_ascii_case("refresh") => Ok(()),
         Some(Commands::Import { submit: false, .. }) => Ok(()),
@@ -778,6 +874,9 @@ fn main() -> Result<()> {
     use std::io::IsTerminal;
 
     let cli = Cli::parse();
+    if cli.debug {
+        tokscale_core::enable_codex_usage_debug();
+    }
     if cli.offline {
         validate_offline_command(cli.command.as_ref())?;
         tokscale_core::network::go_offline();
@@ -1016,7 +1115,19 @@ fn main() -> Result<()> {
             run_import_command(file, format, output, dry_run, submit, importer)
         }
         Some(Commands::Tui { clients, date }) => {
+            // Argument validation first: an unsupported `--home` is actionable
+            // regardless of where the command runs.
             ensure_home_supported_for_tui(&cli.home)?;
+            // The TUI owns the raw-mode terminal and the alternate screen, so a
+            // pipe or a redirect cannot host it. Report that as a usage error
+            // instead of letting `enable_raw_mode` surface a bare OS errno.
+            // Checked before the cursor auto-sync so a piped run does no work.
+            if !can_use_tui {
+                anyhow::bail!(
+                    "The TUI needs an interactive terminal on stdin and stdout. \
+                     Run it from a terminal, or use --light or --json for scripted output."
+                );
+            }
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
             let clients = build_client_filter(clients, &cli.home);
@@ -1044,12 +1155,7 @@ fn main() -> Result<()> {
             reject_unsupported_home_override(&cli.home, "submit")?;
             let (since, until) = build_date_filter(&date, &cli.home);
             let year = normalize_year_filter(&date);
-            // Bypass settings.json defaultClients for the submit path: we want the
-            // submit-specific default_submit_clients() fallback (in run_submit_command)
-            // to fire when the user passes no client flags, not the user's general
-            // defaultClients view filter (which may exclude clients they still want
-            // to upload). Pass an explicit empty defaults slice.
-            let clients = build_client_filter_with_defaults(clients, &[]);
+            let clients = build_submit_client_filter(clients);
             let cursor_timeout = timeout.map(std::time::Duration::from_secs);
             run_submit_command(
                 clients,
@@ -1132,6 +1238,14 @@ fn main() -> Result<()> {
             reject_unsupported_home_override(&cli.home, "capy")?;
             run_capy_command(subcommand)
         }
+        Some(Commands::DevinCloud { subcommand }) => {
+            reject_unsupported_home_override(&cli.home, "devin-cloud")?;
+            run_devin_cloud_command(subcommand)
+        }
+        Some(Commands::FactoryCloud { subcommand }) => {
+            reject_unsupported_home_override(&cli.home, "factory-cloud")?;
+            run_factory_cloud_command(subcommand)
+        }
         Some(Commands::Hindsight { subcommand }) => {
             run_hindsight_command(subcommand, cli.home.as_deref())
         }
@@ -1147,6 +1261,18 @@ fn main() -> Result<()> {
         }) => {
             let clients = build_client_filter(clients, &cli.home);
             run_time_metrics_report(json, cli.home.clone(), clients, &date, no_spinner)
+        }
+        Some(Commands::Sessions {
+            json,
+            clients,
+            date,
+            no_spinner: _,
+        }) => {
+            // DataLoader resolves the scan root from this machine's home, so a
+            // --home override would silently report the wrong profile.
+            reject_unsupported_home_override(&cli.home, "sessions")?;
+            let clients = build_client_filter(clients, &cli.home);
+            run_sessions_report(json, clients, &date, &cli.home)
         }
         Some(Commands::WarmTuiCache) => run_warm_tui_cache(),
         Some(Commands::Config { subcommand }) => {
@@ -1343,6 +1469,12 @@ pub enum ClientFilter {
     Bb,
     Qoder,
     Capy,
+    Raven,
+    Empryo,
+    #[value(name = "devin-cloud")]
+    DevinCloud,
+    #[value(name = "factory-cloud")]
+    FactoryCloud,
     #[value(name = "grok-bot")]
     GrokBot,
     Synthetic,
@@ -1418,6 +1550,10 @@ impl ClientFilter {
             Self::Bb => "bb",
             Self::Qoder => "qoder",
             Self::Capy => "capy",
+            Self::Raven => "raven",
+            Self::Empryo => "empryo",
+            Self::DevinCloud => "devin-cloud",
+            Self::FactoryCloud => "factory-cloud",
             Self::Synthetic => "synthetic",
         }
     }
@@ -1494,6 +1630,10 @@ impl ClientFilter {
             Self::Bb => Some(ClientId::Bb),
             Self::Qoder => Some(ClientId::Qoder),
             Self::Capy => Some(ClientId::Capy),
+            Self::Raven => Some(ClientId::Raven),
+            Self::Empryo => Some(ClientId::Empryo),
+            Self::DevinCloud => Some(ClientId::DevinCloud),
+            Self::FactoryCloud => Some(ClientId::FactoryCloud),
             Self::Synthetic => None,
         }
     }
@@ -1566,6 +1706,10 @@ impl ClientFilter {
             ClientId::Bb => Self::Bb,
             ClientId::Qoder => Self::Qoder,
             ClientId::Capy => Self::Capy,
+            ClientId::Raven => Self::Raven,
+            ClientId::Empryo => Self::Empryo,
+            ClientId::DevinCloud => Self::DevinCloud,
+            ClientId::FactoryCloud => Self::FactoryCloud,
         }
     }
 
@@ -2003,10 +2147,14 @@ where
     }
 }
 
-fn client_filter_includes_capy(clients: &Option<Vec<String>>) -> bool {
+fn client_filter_includes_source(clients: &Option<Vec<String>>, client: &str) -> bool {
     clients
         .as_ref()
-        .is_none_or(|sources| sources.iter().any(|source| source == "capy"))
+        .is_none_or(|sources| sources.iter().any(|source| source == client))
+}
+
+fn client_filter_includes_capy(clients: &Option<Vec<String>>) -> bool {
+    client_filter_includes_source(clients, "capy")
 }
 
 /// Refreshes the Capy usage cache before a local report when a key is saved.
@@ -2021,11 +2169,39 @@ fn auto_sync_capy_for_local_report(home_dir: &Option<String>, clients: &Option<V
     }
 }
 
+fn auto_sync_devin_cloud_for_local_report(
+    home_dir: &Option<String>,
+    clients: &Option<Vec<String>>,
+) {
+    if home_dir.is_some() || !client_filter_includes_source(clients, "devin-cloud") {
+        return;
+    }
+    if let Some(warning) = devin_cloud::auto_sync_for_local_report() {
+        use colored::Colorize;
+        eprintln!("{}", warning.yellow());
+    }
+}
+
+fn auto_sync_factory_cloud_for_local_report(
+    home_dir: &Option<String>,
+    clients: &Option<Vec<String>>,
+) {
+    if home_dir.is_some() || !client_filter_includes_source(clients, "factory-cloud") {
+        return;
+    }
+    if let Some(warning) = factory_cloud::auto_sync_for_local_report() {
+        use colored::Colorize;
+        eprintln!("{}", warning.yellow());
+    }
+}
+
 fn auto_sync_cursor_before_tui(
     home_dir: &Option<String>,
     clients: &Option<Vec<String>>,
 ) -> Result<()> {
     auto_sync_capy_for_local_report(home_dir, clients);
+    auto_sync_devin_cloud_for_local_report(home_dir, clients);
+    auto_sync_factory_cloud_for_local_report(home_dir, clients);
     let had_cursor_cache = has_cursor_usage_cache_for_report(home_dir);
     let explicit_cursor_filter = client_filter_explicitly_requests_cursor(clients);
     let cursor_sync_result = auto_sync_cursor_for_local_report(home_dir, clients);
@@ -2073,6 +2249,11 @@ fn cursor_sync_warning(
 
 const CURSOR_EXPLICIT_SYNC_HINT: &str = "run `tokscale cursor sync` to retry with a longer timeout";
 
+fn build_submit_client_filter(flags: ClientFlags) -> Option<Vec<String>> {
+    // `defaultClients` controls local views, not which clients may be uploaded.
+    build_client_filter_with_defaults(flags, &[])
+}
+
 fn default_submit_clients() -> Vec<String> {
     let mut clients: Vec<String> = tokscale_core::ClientId::iter()
         .filter(|client| client.submit_default())
@@ -2080,6 +2261,10 @@ fn default_submit_clients() -> Vec<String> {
         .collect();
     clients.push("synthetic".to_string());
     clients
+}
+
+fn effective_submit_clients(clients: Option<Vec<String>>) -> Vec<String> {
+    clients.unwrap_or_else(default_submit_clients)
 }
 
 fn reject_unsupported_home_override(home_dir: &Option<String>, command: &str) -> Result<()> {
@@ -2459,6 +2644,8 @@ impl LocalReportContext {
         let spinner = spinner_message.map(LightSpinner::start);
         let cursor_sync_result = auto_sync_cursor_for_local_report(&home_dir, &clients);
         auto_sync_capy_for_local_report(&home_dir, &clients);
+        auto_sync_devin_cloud_for_local_report(&home_dir, &clients);
+        auto_sync_factory_cloud_for_local_report(&home_dir, &clients);
         let cursor_setup_warnings = setup_warnings_for_report(&home_dir, &clients);
         let use_env_roots = use_env_roots(&home_dir);
 
@@ -3395,6 +3582,11 @@ fn run_models_report(
             Some(range) => format!("Token Usage Report by Model ({})", range),
             None => "Token Usage Report by Model".to_string(),
         };
+        append_report_message_counts(
+            &mut table,
+            report.entries.iter().map(|e| e.message_count),
+            i64::from(report.total_messages),
+        );
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
@@ -3460,6 +3652,11 @@ fn run_monthly_report(
         .block_on(async { get_monthly_report_v2(context.report_options(GroupBy::default())).await })
         .map_err(|e| anyhow::anyhow!(e))?;
     let mut report = report;
+    let total_messages: i64 = report
+        .entries
+        .iter()
+        .map(|entry| i64::from(entry.message_count))
+        .sum();
     if hide_zero {
         // Display-only filter: totals still include the hidden rows.
         report.entries.retain(|e| {
@@ -3729,6 +3926,11 @@ fn run_monthly_report(
             Some(range) => format!("Monthly Token Usage Report ({})", range),
             None => "Monthly Token Usage Report".to_string(),
         };
+        append_report_message_counts(
+            &mut table,
+            report.entries.iter().map(|e| e.message_count),
+            total_messages,
+        );
         println!("\n  \x1b[36m{}\x1b[0m\n", title);
         println!("{}", dim_borders(&table.to_string()));
 
@@ -3747,6 +3949,34 @@ fn run_monthly_report(
     }
 
     Ok(())
+}
+
+fn append_report_message_counts(
+    table: &mut comfy_table::Table,
+    counts: impl Iterator<Item = i32>,
+    total: i64,
+) {
+    use comfy_table::{Cell, CellAlignment, Color};
+
+    let Some(mut header) = table.header().cloned() else {
+        return;
+    };
+    header.add_cell(Cell::new("Msgs").fg(Color::Cyan));
+    table.set_header(header);
+
+    // Both tables render one row per entry, followed by the total row.
+    let mut rows = table.row_iter_mut();
+    let Some(total_row) = rows.next_back() else {
+        return;
+    };
+    for (row, count) in rows.zip(counts) {
+        row.add_cell(Cell::new(count).set_alignment(CellAlignment::Right));
+    }
+    total_row.add_cell(
+        Cell::new(total)
+            .fg(Color::Yellow)
+            .set_alignment(CellAlignment::Right),
+    );
 }
 
 fn run_hourly_report(
@@ -4994,13 +5224,38 @@ fn run_clients_command(json: bool, home_dir: Option<String>) -> Result<()> {
                     }
                 }
             }
+            if client == ClientId::DevinCli {
+                let mut devin_cli_candidates = Vec::new();
+                if let Some(cli_dir) = Path::new(&sessions_path).parent() {
+                    devin_cli_candidates.push(cli_dir.join("sessions"));
+                }
+                for root in
+                    tokscale_core::scanner::devin_cli_additional_roots(&home_dir_str, use_env_roots)
+                {
+                    devin_cli_candidates.push(root.join("sessions"));
+                    devin_cli_candidates.push(root.join("sessions.db"));
+                }
+                for candidate in devin_cli_candidates {
+                    let path_str = candidate.to_string_lossy().to_string();
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
+                        additional_paths.push(AdditionalPath {
+                            path: path_str,
+                            exists: candidate.exists(),
+                        });
+                    }
+                }
+            }
             if client == ClientId::DevinDesktop {
                 for root in tokscale_core::scanner::devin_desktop_additional_roots(
                     &home_dir_str,
                     use_env_roots,
                 ) {
                     let path_str = root.to_string_lossy().to_string();
-                    if !additional_paths.iter().any(|p| p.path == path_str) {
+                    if path_str != sessions_path
+                        && !additional_paths.iter().any(|p| p.path == path_str)
+                    {
                         additional_paths.push(AdditionalPath {
                             path: path_str,
                             exists: root.exists(),
@@ -5458,6 +5713,10 @@ const COPILOT_SUBMISSION_PARSER_VERSION: u32 = 2;
 // to the server-provided usage timestamp. The receiver replaces the complete
 // Amp daily layout at this generation, preserving lifetime totals.
 const AMP_SUBMISSION_PARSER_VERSION: u32 = 2;
+// Goose v2 dates each recorded call by its usage-ledger timestamp instead of
+// the session's creation day. Tokens only move between days, so the receiver
+// replaces the complete Goose daily layout at this generation.
+const GOOSE_SUBMISSION_PARSER_VERSION: u32 = 2;
 // The receiver admits the MiMo CLI/desktop split atomically only when both
 // selected surfaces declare this generation and cover the credited history.
 // This is a submission contract, independent of the on-disk parser cache version.
@@ -6023,6 +6282,7 @@ fn submit_scan_scope(
                 }
                 "copilot" => COPILOT_SUBMISSION_PARSER_VERSION,
                 "devin-cli" => DEVIN_CLI_SUBMISSION_PARSER_VERSION,
+                "goose" => GOOSE_SUBMISSION_PARSER_VERSION,
                 "micode" | "micode-desktop" => MICODE_SUBMISSION_PARSER_VERSION,
                 _ => SUBMISSION_PARSER_VERSION,
             };
@@ -6509,6 +6769,127 @@ fn run_time_metrics_report(
         println!("Max concurrent sessions: {}", m.max_concurrent_sessions);
         println!("Total sessions:          {}", m.session_count);
         println!("Processing time:         {}ms", report.processing_time_ms);
+    }
+
+    Ok(())
+}
+
+/// One row of `tokscale sessions --json`. Subagent sessions are rolled into
+/// their parent, matching the TUI Sessions tab.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionReportRow<'a> {
+    client: &'a str,
+    session_id: &'a str,
+    title: Option<&'a str>,
+    workspace: Option<&'a str>,
+    workspace_path: Option<&'a str>,
+    models: Vec<&'a str>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    reasoning: u64,
+    cost: f64,
+    message_count: u32,
+    turn_count: u32,
+    subagent_count: u32,
+    first_active_ms: i64,
+    last_active_ms: i64,
+}
+
+impl<'a> SessionReportRow<'a> {
+    fn new(s: &'a tui::data::SessionUsage, project: Option<&'a tui::data::ProjectUsage>) -> Self {
+        let (workspace, workspace_path) = match project {
+            Some(project) => (Some(project.label.as_str()), project.path.as_deref()),
+            None => (s.workspace_label.as_deref(), None),
+        };
+        Self {
+            client: &s.client,
+            session_id: &s.session_id,
+            title: s.title.as_deref(),
+            workspace,
+            workspace_path,
+            models: s.models.iter().map(|m| m.display_name.as_str()).collect(),
+            input: s.tokens.input,
+            output: s.tokens.output,
+            cache_read: s.tokens.cache_read,
+            cache_write: s.tokens.cache_write,
+            reasoning: s.tokens.reasoning,
+            cost: s.cost,
+            message_count: s.message_count,
+            turn_count: s.turn_count,
+            subagent_count: s.subagent_count,
+            first_active_ms: s.first_active_ms,
+            last_active_ms: s.last_active_ms,
+        }
+    }
+}
+
+fn run_sessions_report(
+    json: bool,
+    clients: Option<Vec<String>>,
+    date: &DateRangeFlags,
+    home_dir: &Option<String>,
+) -> Result<()> {
+    use crate::tui::{DataLoader, TUI_DEFAULT_GROUP_BY};
+
+    let (since, until) = build_date_filter(date, home_dir);
+    let sources = clients.unwrap_or_else(|| {
+        ClientFilter::default_set()
+            .into_iter()
+            .map(|filter| filter.as_filter_str().to_string())
+            .collect()
+    });
+
+    let started = std::time::Instant::now();
+    let data = DataLoader::with_filters(None, since, until, date.year.clone())
+        .with_projects_enabled(true)
+        .load_for_sources(sources, &TUI_DEFAULT_GROUP_BY)?;
+
+    let projects: std::collections::HashMap<_, _> = data
+        .projects
+        .iter()
+        .map(|project| (project.group_key.as_str(), project))
+        .collect();
+    let mut sessions: Vec<_> = data.sessions_rolled.iter().collect();
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_active_ms));
+    let rows: Vec<_> = sessions
+        .into_iter()
+        .map(|s| {
+            let project = s
+                .project_group_key
+                .as_deref()
+                .and_then(|key| projects.get(key).copied());
+            SessionReportRow::new(s, project)
+        })
+        .collect();
+
+    if json {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SessionsReportJson<'a> {
+            sessions: Vec<SessionReportRow<'a>>,
+            total_cost: f64,
+            processing_time_ms: u128,
+        }
+        let output = SessionsReportJson {
+            total_cost: rows.iter().map(|r| r.cost).sum(),
+            sessions: rows,
+            processing_time_ms: started.elapsed().as_millis(),
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        for r in &rows {
+            let label = r.title.or(r.workspace).unwrap_or(r.session_id);
+            let model = r.models.first().copied().unwrap_or("-");
+            let span = format_duration_ms(r.last_active_ms - r.first_active_ms);
+            println!(
+                "{:<10} {:<32} {:<20} {:>9} ${:.2}",
+                r.client, label, model, span, r.cost
+            );
+        }
+        println!("{} sessions", rows.len());
     }
 
     Ok(())
@@ -7511,9 +7892,7 @@ fn run_autosubmit_command(subcommand: commands::autosubmit::AutosubmitSubcommand
                 None,
             ) {
                 Ok(()) => {
-                    commands::autosubmit::record_run_success(
-                        chrono::Utc::now().timestamp_millis(),
-                    )?;
+                    commands::autosubmit::record_run_success(now_ms)?;
                     Ok(())
                 }
                 Err(err) => {
@@ -7580,7 +7959,7 @@ fn run_submit_command(
     let explicit_hindsight_filter = client_filter_explicitly_requests_hindsight(&clients);
     let full_history_scan = since.is_none() && until.is_none() && year.is_none();
     let explicit_client_filter = clients.is_some();
-    let clients = clients.or_else(|| Some(default_submit_clients()));
+    let clients = Some(effective_submit_clients(clients));
 
     let include_cursor = clients
         .as_ref()
@@ -7619,6 +7998,54 @@ fn run_submit_command(
             println!(
                 "{}",
                 capy::sync_failure_warning(&err, had_capy_cache).yellow()
+            );
+        }
+    }
+
+    let include_devin_cloud = client_filter_includes_source(&clients, "devin-cloud");
+    if include_devin_cloud && devin_cloud::has_credentials() {
+        println!("{}", "  Syncing Devin Cloud usage data...".bright_black());
+        let had_devin_cloud_cache = devin_cloud::has_reportable_usage_cache();
+        let rt_sync = Runtime::new()?;
+        let sync_result = rt_sync.block_on(devin_cloud::sync_devin_cloud_cache(full_history_scan));
+        if sync_result.synced {
+            println!(
+                "{}",
+                format!(
+                    "  Devin Cloud: {} consumption rows synced ({} with exact tokens)",
+                    sync_result.rows, sync_result.token_rows
+                )
+                .bright_black()
+            );
+        } else if let Some(err) = sync_result.error {
+            println!(
+                "{}",
+                devin_cloud::sync_failure_warning(&err, had_devin_cloud_cache).yellow()
+            );
+        }
+    }
+    let include_factory_cloud = clients
+        .as_ref()
+        .is_none_or(|s| s.iter().any(|src| src == "factory-cloud"));
+    if include_factory_cloud && factory_cloud::has_credentials() {
+        println!("{}", "  Syncing Factory Cloud usage data...".bright_black());
+        let had_factory_cloud_cache = factory_cloud::has_reportable_usage_cache();
+        let rt_sync = Runtime::new()?;
+        let sync_result =
+            rt_sync.block_on(factory_cloud::sync_factory_cloud_cache(full_history_scan));
+        if sync_result.synced {
+            println!(
+                "{}",
+                format!(
+                    "  Factory Cloud: {} consumption rows synced ({} with exact tokens)",
+                    sync_result.rows, sync_result.token_rows
+                )
+                .bright_black()
+            );
+        } else if let Some(err) = sync_result.error {
+            println!(
+                "{}",
+                factory_cloud::sync_failure_warning(&err, had_factory_cloud_cache).yellow()
             );
         }
     }
@@ -8017,6 +8444,15 @@ fn post_submission(
                 }
                 if let Some(days) = metrics.active_days {
                     println!("{}", format!("    Active days: {}", days).bright_black());
+                }
+            }
+            if auth_token.source == auth::ApiTokenSource::StoredCredentials {
+                if let Some(server_username) = body.username.as_deref() {
+                    let _ = auth::sync_stored_credentials_profile(
+                        &auth_token.token,
+                        server_username,
+                        None,
+                    );
                 }
             }
             if let Some(username) = body
@@ -8423,6 +8859,30 @@ fn run_capy_command(subcommand: CapySubcommand) -> Result<()> {
         CapySubcommand::Logout { purge_cache } => capy::run_capy_logout(purge_cache),
         CapySubcommand::Status { json } => capy::run_capy_status(json),
         CapySubcommand::Sync { json } => capy::run_capy_sync(json),
+    }
+}
+
+fn run_devin_cloud_command(subcommand: DevinCloudSubcommand) -> Result<()> {
+    match subcommand {
+        DevinCloudSubcommand::Login { users } => devin_cloud::run_devin_cloud_login(users),
+        DevinCloudSubcommand::Logout { purge_cache } => {
+            devin_cloud::run_devin_cloud_logout(purge_cache)
+        }
+        DevinCloudSubcommand::Status { json } => devin_cloud::run_devin_cloud_status(json),
+        DevinCloudSubcommand::Sync { json, full } => devin_cloud::run_devin_cloud_sync(json, full),
+    }
+}
+
+fn run_factory_cloud_command(subcommand: FactoryCloudSubcommand) -> Result<()> {
+    match subcommand {
+        FactoryCloudSubcommand::Login {} => factory_cloud::run_factory_cloud_login(),
+        FactoryCloudSubcommand::Logout { purge_cache } => {
+            factory_cloud::run_factory_cloud_logout(purge_cache)
+        }
+        FactoryCloudSubcommand::Status { json } => factory_cloud::run_factory_cloud_status(json),
+        FactoryCloudSubcommand::Sync { json, full } => {
+            factory_cloud::run_factory_cloud_sync(json, full)
+        }
     }
 }
 
@@ -11396,6 +11856,24 @@ mod tests {
         assert_eq!(scope.parser_versions.get("droid"), Some(&1));
     }
 
+    /// Goose generation 2 moves recorded calls from the session's creation day
+    /// to their usage-ledger day. The receiver replaces the Goose daily layout
+    /// only from a full snapshot at that generation, so even a date-bounded
+    /// submit must declare it and ship Goose complete.
+    #[test]
+    fn submit_scan_scope_declares_goose_generation_and_full_history() {
+        let clients = vec!["codex".to_string(), "goose".to_string()];
+        for full_history in [true, false] {
+            let scope = submit_scan_scope(Some(&clients), full_history, true).expect("scope");
+            assert_eq!(
+                scope.parser_versions.get("goose"),
+                Some(&GOOSE_SUBMISSION_PARSER_VERSION)
+            );
+            assert!(scope.full_history_clients.contains(&"goose".to_string()));
+        }
+        assert_eq!(GOOSE_SUBMISSION_PARSER_VERSION, 2);
+    }
+
     /// The receiver registers generation 2 for the whole Antigravity family
     /// (`SUPPORTED_VERSIONED_PARSERS`) and freezes a family that declares two
     /// generations at once, so all three sources must move together.
@@ -12280,6 +12758,166 @@ mod tests {
     }
 
     #[test]
+    fn clap_accepts_devin_cloud_commands() {
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "sync"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "sync", "--full"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "logout"]).is_ok());
+    }
+
+    #[test]
+    fn clap_devin_cloud_login_accepts_user_filters_but_not_key_arguments() {
+        assert!(Cli::try_parse_from(["tokscale", "devin-cloud", "login"]).is_ok());
+        let cli = Cli::try_parse_from([
+            "tokscale",
+            "devin-cloud",
+            "login",
+            "--user",
+            "devin@example.com",
+            "--user",
+            "user-123",
+        ])
+        .expect("Devin Cloud login should accept repeated --user filters");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::DevinCloud {
+                subcommand: DevinCloudSubcommand::Login { users, .. },
+            }) if users == ["devin@example.com", "user-123"]
+        ));
+
+        // Org secrets must not be accepted through shell history or process arguments.
+        let error = Cli::try_parse_from(["tokscale", "devin-cloud", "login", "--key", "synthetic"])
+            .err()
+            .expect("Devin Cloud login should reject --key");
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn devin_cloud_submit_requires_explicit_client_selection() {
+        let submit_flags = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["tokscale", "submit"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Some(Commands::Submit { clients, .. }) = cli.command else {
+                panic!("expected submit");
+            };
+            clients
+        };
+        let view_defaults = vec!["devin-cloud".to_string()];
+        assert_eq!(
+            build_client_filter_with_defaults(submit_flags(&[]), &view_defaults),
+            Some(view_defaults.clone())
+        );
+        let implicit_submit = build_submit_client_filter(submit_flags(&[]));
+        assert!(implicit_submit.is_none());
+        let default_submit = effective_submit_clients(implicit_submit);
+        assert!(!default_submit.contains(&"devin-cloud".to_string()));
+        let explicit_submit =
+            build_submit_client_filter(submit_flags(&["--client", "devin-cloud"]));
+        assert_eq!(effective_submit_clients(explicit_submit), view_defaults);
+    }
+
+    #[test]
+    fn devin_cloud_submit_respects_offline_and_home_boundaries() {
+        for command in [
+            &["submit", "--client", "devin-cloud"][..],
+            &["autosubmit", "run"][..],
+        ] {
+            let cli = Cli::try_parse_from(
+                ["tokscale", "--offline", "--home", "isolated-home"]
+                    .into_iter()
+                    .chain(command.iter().copied()),
+            )
+            .unwrap();
+            assert!(validate_offline_command(cli.command.as_ref()).is_err());
+            assert!(reject_unsupported_home_override(&cli.home, command[0]).is_err());
+        }
+        let local = Cli::try_parse_from([
+            "tokscale",
+            "--offline",
+            "--home",
+            "isolated-home",
+            "graph",
+            "--client",
+            "devin-cloud",
+            "--no-spinner",
+        ])
+        .unwrap();
+        assert!(validate_offline_command(local.command.as_ref()).is_ok());
+        assert!(!use_env_roots(&local.home));
+    }
+
+    #[test]
+    fn client_filter_round_trips_devin_cloud() {
+        assert_eq!(
+            ClientFilter::from_filter_str("devin-cloud"),
+            Some(ClientFilter::DevinCloud)
+        );
+        assert_eq!(ClientFilter::DevinCloud.as_filter_str(), "devin-cloud");
+        assert_eq!(
+            ClientFilter::DevinCloud.to_client_id(),
+            Some(tokscale_core::ClientId::DevinCloud)
+        );
+    }
+
+    #[test]
+    fn clap_accepts_factory_cloud_commands() {
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "sync", "--full"]).is_ok());
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "logout"]).is_ok());
+        // The API key is a secret: it must not be passable as a CLI argument,
+        // where shell history and process listings would expose it.
+        assert!(Cli::try_parse_from(["tokscale", "factory-cloud", "login"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "tokscale",
+            "factory-cloud",
+            "login",
+            "--key",
+            "factory_synthetic"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn factory_cloud_is_not_submitted_by_default_but_round_trips_explicitly() {
+        // Factory Cloud rows are org-wide UTC day/model aggregates that overlap
+        // the same BYOK usage Droid logs locally, so the default submit set
+        // must exclude factory-cloud; only explicit selection may include it.
+        let default_clients = default_submit_clients();
+        assert!(!default_clients.contains(&"factory-cloud".to_string()));
+        assert!(default_clients.contains(&"droid".to_string()));
+
+        assert_eq!(
+            ClientFilter::from_filter_str("factory-cloud"),
+            Some(ClientFilter::FactoryCloud)
+        );
+        assert_eq!(
+            ClientFilter::FactoryCloud.to_client_id(),
+            Some(tokscale_core::ClientId::FactoryCloud)
+        );
+        assert!(!tokscale_core::ClientId::FactoryCloud.submit_default());
+    }
+
+    #[test]
+    fn client_filter_round_trips_factory_cloud() {
+        assert_eq!(
+            ClientFilter::from_filter_str("factory-cloud"),
+            Some(ClientFilter::FactoryCloud)
+        );
+        assert_eq!(ClientFilter::FactoryCloud.as_filter_str(), "factory-cloud");
+        assert_eq!(
+            ClientFilter::FactoryCloud.to_client_id(),
+            Some(tokscale_core::ClientId::FactoryCloud)
+        );
+    }
+
+    #[test]
     fn client_filter_round_trips_warp() {
         assert_eq!(
             ClientFilter::from_filter_str("warp"),
@@ -12330,6 +12968,23 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("tokscale warp"));
         assert!(warnings[0].contains("does not infer tokens from request counts"));
+    }
+
+    #[test]
+    fn client_filter_round_trips_empryo() {
+        assert_eq!(
+            ClientFilter::from_filter_str("empryo"),
+            Some(ClientFilter::Empryo)
+        );
+        assert_eq!(ClientFilter::Empryo.as_filter_str(), "empryo");
+        assert_eq!(
+            ClientFilter::Empryo.to_client_id(),
+            Some(tokscale_core::ClientId::Empryo)
+        );
+        assert_eq!(
+            ClientFilter::from_client_id(tokscale_core::ClientId::Empryo),
+            ClientFilter::Empryo
+        );
     }
 
     #[test]
@@ -12511,6 +13166,25 @@ mod tests {
             ),
             tui::CacheResult::Miss
         ));
+    }
+
+    #[test]
+    fn sessions_json_row_uses_camel_case_and_keeps_activity_window() {
+        let mut usage = tui::data::SessionUsage::new("claude", "abc");
+        usage.tokens.input = 10;
+        usage.tokens.output = 20;
+        usage.cost = 1.5;
+        usage.first_active_ms = 1_000;
+        usage.last_active_ms = 61_000;
+        let row = SessionReportRow::new(&usage, None);
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["sessionId"], "abc");
+        assert_eq!(json["client"], "claude");
+        assert_eq!(json["input"], 10);
+        assert_eq!(json["output"], 20);
+        assert_eq!(json["firstActiveMs"], 1_000);
+        assert_eq!(json["lastActiveMs"], 61_000);
+        assert!(json["workspace"].is_null());
     }
 
     #[test]

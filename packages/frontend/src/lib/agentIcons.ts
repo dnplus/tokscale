@@ -24,6 +24,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   codebuff: "/assets/v2/agents/client-codebuff.webp",
   freebuff: "/assets/v2/agents/client-freebuff.webp",
   droid: "/assets/v2/agents/client-droid.webp",
+  "factory-cloud": "/assets/v2/agents/client-droid.webp",
   openclaw: "/assets/v2/agents/client-openclaw.webp",
   hermes: "/assets/v2/agents/client-hermes.webp",
   pi: "/assets/v2/agents/client-pi.webp",
@@ -57,6 +58,7 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   codebuddy: "/assets/v2/agents/pc3-gtimg-com-43068-48-1764842447.webp",
   workbuddy: "/assets/v2/agents/static-workbuddy-cn-share-logo.webp",
   "devin-cli": "/assets/v2/agents/client-devin.webp",
+  "devin-cloud": "/assets/v2/agents/client-devin.webp",
   "devin-desktop": "/assets/v2/agents/client-devin.webp",
   senpi: "/assets/v2/agents/client-senpi.webp",
   augment: "/assets/v2/agents/gh-augmentcode.webp",
@@ -77,6 +79,9 @@ export const AGENT_ICONS: Readonly<Record<string, string>> = {
   bb: "/assets/v2/agents/gh-get-bb.webp",
   qoder: "/assets/v2/agents/gh-alibaba.webp",
   capy: "/assets/v2/agents/client-capy.webp",
+  // Raven v0.2.8 icon (Apache-2.0). The license is beside the asset.
+  raven: "/assets/v2/agents/raven.png",
+  empryo: "/assets/v2/agents/client-empryo.webp",
 };
 
 /** Vendored icon for a client id, or null when there is none. */

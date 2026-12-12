@@ -75,7 +75,7 @@ static HTTPS_RPC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 #[cfg(not(target_os = "windows"))]
 static HTTPS_RPC_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
-static RPC_TRANSPORT: OnceLock<Mutex<HashMap<u16, RpcTransport>>> = OnceLock::new();
+static RPC_TRANSPORT: OnceLock<Mutex<HashMap<u16, (u32, RpcTransport)>>> = OnceLock::new();
 
 /// Which transport an Antigravity RPC port has already answered on.
 ///
@@ -87,24 +87,25 @@ static RPC_TRANSPORT: OnceLock<Mutex<HashMap<u16, RpcTransport>>> = OnceLock::ne
 /// user's whole history. `probe_heartbeat` already learns the answer during
 /// discovery; this is where that answer is kept instead of thrown away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RpcTransport {
+pub(crate) enum RpcTransport {
     PlainHttp,
     Https,
 }
 
-fn rpc_transport_cache() -> &'static Mutex<HashMap<u16, RpcTransport>> {
+fn rpc_transport_cache() -> &'static Mutex<HashMap<u16, (u32, RpcTransport)>> {
     RPC_TRANSPORT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// A poisoned lock only means some other thread panicked mid-update; the cache
 /// is an optimization, so treat that as "unknown" rather than propagating.
-fn cached_rpc_transport(port: u16) -> Option<RpcTransport> {
-    rpc_transport_cache().lock().ok()?.get(&port).copied()
+pub(crate) fn cached_rpc_transport(pid: u32, port: u16) -> Option<RpcTransport> {
+    let (cached_pid, transport) = rpc_transport_cache().lock().ok()?.get(&port).copied()?;
+    (cached_pid == pid).then_some(transport)
 }
 
-fn remember_rpc_transport(port: u16, transport: RpcTransport) {
+pub(crate) fn remember_rpc_transport(pid: u32, port: u16, transport: RpcTransport) {
     if let Ok(mut cache) = rpc_transport_cache().lock() {
-        cache.insert(port, transport);
+        cache.insert(port, (pid, transport));
     }
 }
 
@@ -1266,7 +1267,7 @@ pub fn detect_antigravity_connections() -> Result<Vec<AntigravityConnection>> {
     for candidate in candidates {
         let ports = candidate_probe_ports(&candidate, find_listening_ports(candidate.pid)?);
         for port in ports {
-            if probe_heartbeat(port, &candidate.csrf_token) {
+            if probe_heartbeat(candidate.pid, port, &candidate.csrf_token) {
                 connections.push(AntigravityConnection {
                     pid: candidate.pid,
                     port,
@@ -1304,7 +1305,7 @@ fn candidate_probe_ports(candidate: &ProcessCandidate, mut ports: Vec<u16>) -> V
 fn detect_process_candidates() -> Result<Vec<ProcessCandidate>> {
     #[cfg(target_os = "windows")]
     {
-        return detect_windows_process_candidates();
+        detect_windows_process_candidates()
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1359,8 +1360,16 @@ fn detect_unix_process_candidates() -> Result<Vec<ProcessCandidate>> {
             continue;
         }
 
-        let Some(csrf_token) = extract_csrf_token(&command) else {
-            continue;
+        // Antigravity IDE 2.38+ hub language servers receive their CSRF token
+        // on stdin (`--read_host_bridge_token_from_stdin`) instead of argv, so
+        // argv extraction alone finds no token and the server is skipped.
+        // Fall back to the token recorded in the candidate's own environment.
+        let csrf_token = match extract_csrf_token(&command) {
+            Some(token) => token,
+            None => match process_env_csrf_token(pid) {
+                Some(token) => token,
+                None => continue,
+            },
         };
         let declared_port = extract_declared_port(&command);
 
@@ -1529,6 +1538,35 @@ fn extract_csrf_token(command: &str) -> Option<String> {
     }
 }
 
+/// Reads a CSRF token from a candidate process environment on Linux.
+///
+/// The hub language server keeps the token that answers its loopback RPC in
+/// `ANTIGRAVITY_SERVER_CSRF_TOKEN`; `agy`-spawned agent shells also carry
+/// `ANTIGRAVITY_CSRF_TOKEN`. The value is validated with the same rules as an
+/// argv token so unrelated environment content cannot pose as a candidate.
+#[cfg(target_os = "linux")]
+fn process_env_csrf_token(pid: u32) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    for name in ["ANTIGRAVITY_SERVER_CSRF_TOKEN", "ANTIGRAVITY_CSRF_TOKEN"] {
+        let prefix = format!("{name}=");
+        let token = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_string));
+        if let Some(token) = token {
+            if token.len() >= 32 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_env_csrf_token(_pid: u32) -> Option<String> {
+    None
+}
+
 fn extract_declared_port(command: &str) -> Option<u16> {
     extract_flag_value(command, "--extension_server_port")?
         .parse::<u16>()
@@ -1555,7 +1593,7 @@ fn extract_flag_value(command: &str, flag: &str) -> Option<String> {
 fn find_listening_ports(pid: u32) -> Result<Vec<u16>> {
     #[cfg(target_os = "windows")]
     {
-        return find_windows_listening_ports(pid);
+        find_windows_listening_ports(pid)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1682,17 +1720,22 @@ fn parse_port_from_line(line: &str) -> Option<u16> {
     None
 }
 
-fn probe_heartbeat(port: u16, csrf_token: &str) -> bool {
-    // Discovery is the one place that legitimately has to try both. Record the
-    // winner so the per-session RPCs that follow do not re-derive it.
-    if probe_plain_http_heartbeat(port, csrf_token) {
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
-        return true;
-    }
-
-    if probe_https_heartbeat(port, csrf_token) {
-        remember_rpc_transport(port, RpcTransport::Https);
-        return true;
+fn probe_heartbeat(pid: u32, port: u16, csrf_token: &str) -> bool {
+    // On a new port, a plaintext request makes TLS-only agy listeners log an
+    // error in the user's terminal. Reuse a known transport across refreshes.
+    let transports = match cached_rpc_transport(pid, port) {
+        Some(RpcTransport::PlainHttp) => [RpcTransport::PlainHttp, RpcTransport::Https],
+        _ => [RpcTransport::Https, RpcTransport::PlainHttp],
+    };
+    for transport in transports {
+        let answered = match transport {
+            RpcTransport::Https => probe_https_heartbeat(port, csrf_token),
+            RpcTransport::PlainHttp => probe_plain_http_heartbeat(port, csrf_token),
+        };
+        if answered {
+            remember_rpc_transport(pid, port, transport);
+            return true;
+        }
     }
 
     false
@@ -2029,9 +2072,22 @@ fn run_windows_powershell(script: &str) -> Result<String> {
     }
 }
 
+/// Prevent Windows console windows from flashing when spawning helper
+/// processes (`powershell`, `netstat`, `curl.exe`) from a headless GUI host;
+/// `CREATE_NO_WINDOW` is not inherited by child processes.
+#[cfg(target_os = "windows")]
+fn hide_windows_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
 fn run_command_output(program: &str, args: &[&str]) -> Result<std::process::Output> {
-    let output = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    hide_windows_console(&mut cmd);
+    let output = cmd
         .output()
         .with_context(|| format!("Failed to run {} {}", program, args.join(" ")))?;
     Ok(output)
@@ -2298,7 +2354,7 @@ fn rpc_request_with_deadline(
 ) -> Result<Value> {
     // A port already known to speak TLS will never answer plaintext, so the
     // plaintext leg here is pure latency — see [`RpcTransport`].
-    if cached_rpc_transport(connection.port) == Some(RpcTransport::Https) {
+    if cached_rpc_transport(connection.pid, connection.port) == Some(RpcTransport::Https) {
         return https_rpc_request(
             connection,
             method,
@@ -2315,12 +2371,12 @@ fn rpc_request_with_deadline(
         rpc_timeout_for_deadline(deadline)?,
     ) {
         Ok(value) => {
-            remember_rpc_transport(connection.port, RpcTransport::PlainHttp);
+            remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
             Ok(value)
         }
         Err(http_err) => {
             if is_rpc_cap_error(&http_err) {
-                remember_rpc_transport(connection.port, RpcTransport::PlainHttp);
+                remember_rpc_transport(connection.pid, connection.port, RpcTransport::PlainHttp);
                 return Err(http_err);
             }
             let value = https_rpc_request(
@@ -2334,7 +2390,7 @@ fn rpc_request_with_deadline(
                     "HTTP RPC failed ({http_err:#}); HTTPS fallback also failed for Antigravity RPC {method}"
                 )
             })?;
-            remember_rpc_transport(connection.port, RpcTransport::Https);
+            remember_rpc_transport(connection.pid, connection.port, RpcTransport::Https);
             Ok(value)
         }
     }
@@ -2364,7 +2420,7 @@ fn rpc_timeout_for_deadline(deadline: Option<&SyncDeadline>) -> Result<Duration>
 /// handed to a configured remote proxy together with the CSRF token and the
 /// RPC body. The non-Windows path gets the same guarantee from `reqwest`'s
 /// `.no_proxy()`.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn windows_curl_rpc_args(url: &str) -> Vec<&str> {
     windows_curl_rpc_args_with_timeout(url, "10")
 }
@@ -2430,7 +2486,7 @@ fn drain_curl_stderr_with_cap<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u
     kept
 }
 
-fn https_rpc_request(
+pub(crate) fn https_rpc_request(
     connection: &AntigravityConnection,
     method: &str,
     body: &Value,
@@ -2486,11 +2542,13 @@ fn https_rpc_request(
         const MAX_CURL_STDERR_BYTES: usize = 64 * 1024;
 
         let max_time = format!("{:.3}", timeout.as_secs_f64().max(0.001));
-        let mut child = std::process::Command::new(&system32_curl)
-            .args(windows_curl_rpc_args_with_timeout(&url, &max_time))
+        let mut cmd = std::process::Command::new(&system32_curl);
+        cmd.args(windows_curl_rpc_args_with_timeout(&url, &max_time))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        hide_windows_console(&mut cmd);
+        let mut child = cmd
             .spawn()
             .with_context(|| "Failed to execute curl.exe for Windows RPC fallback")?;
 
@@ -3880,6 +3938,171 @@ mod tests {
         ));
     }
 
+    /// Spawns a `sleep` process carrying the given variables so
+    /// `process_env_csrf_token` has a real `/proc/<pid>/environ` to read.
+    /// The inherited harness environment is cleared first, so a developer
+    /// shell or CI runner that exports the Antigravity CSRF variables cannot
+    /// leak a real token into fixtures that assert on absence: the child
+    /// environment is exactly the fixture's pairs.
+    #[cfg(target_os = "linux")]
+    fn spawn_csrf_sleeper(envs: &[(&str, &str)]) -> KillOnDrop {
+        use std::process::Command;
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        cmd.env_clear();
+        for (name, value) in envs {
+            cmd.env(name, value);
+        }
+        KillOnDrop(cmd.spawn().expect("spawn sleeper"))
+    }
+
+    /// /proc/<pid>/environ can read back empty until the child's exec
+    /// settles after posix_spawn, so poll until a marker variable is
+    /// visible instead of asserting on the first instant.
+    #[cfg(target_os = "linux")]
+    fn wait_for_sleeper_environ(guard: &KillOnDrop) -> bool {
+        let needle = b"TOKSCALE_TEST_ENV_SETTLED=1";
+        for _ in 0..50 {
+            if let Ok(environ) = std::fs::read(format!("/proc/{}/environ", guard.0.id())) {
+                if environ
+                    .split(|byte| *byte == 0)
+                    .any(|entry| entry == needle)
+                {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Regression: the fixture sleeper must run with exactly the environment
+    /// the fixture specifies. `Command` otherwise inherits the whole harness
+    /// environment, and a shell or CI runner that exports the Antigravity
+    /// CSRF variables would hand a real token to fixtures that assert on
+    /// absence. Exact equality (not mere absence of the two names) fails on
+    /// every machine if the environment clearing is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_csrf_sleeper_environment_is_exactly_the_fixture() {
+        let guard = spawn_csrf_sleeper(&[("TOKSCALE_TEST_ENV_SETTLED", "1")]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+        let environ = std::fs::read(format!("/proc/{}/environ", guard.0.id())).unwrap();
+        let mut entries: Vec<Vec<u8>> = environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.to_vec())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![b"TOKSCALE_TEST_ENV_SETTLED=1".to_vec()],
+            "fixture sleeper inherited environment entries"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_reads_server_token_from_environment() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_falls_back_to_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_prefers_server_token_over_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            (
+                "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+                "48bae936-eab4-4b1d-afdb-3d20ca8ec785",
+            ),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("48bae936-eab4-4b1d-afdb-3d20ca8ec785")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_rejects_short_and_non_hex_values() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            (
+                "ANTIGRAVITY_CSRF_TOKEN",
+                "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+            ),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_skips_invalid_server_token_for_valid_agent_token() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "too-short"),
+            ("ANTIGRAVITY_CSRF_TOKEN", "0f1e2d3c4b5a69788796a5b4c3d2e1f0"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(
+            process_env_csrf_token(guard.0.id()).as_deref(),
+            Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_env_csrf_token_ignores_unrelated_variables() {
+        let guard = spawn_csrf_sleeper(&[
+            ("TOKSCALE_TEST_ENV_SETTLED", "1"),
+            ("OTHER_TOKEN", "48bae936-eab4-4b1d-afdb-3d20ca8ec785"),
+        ]);
+        assert!(wait_for_sleeper_environ(&guard));
+        assert_eq!(process_env_csrf_token(guard.0.id()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct KillOnDrop(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn is_antigravity_process_matches_language_server_variants() {
         assert!(is_antigravity_process(
@@ -4697,13 +4920,72 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_reuses_transport_only_for_the_same_process_and_port() {
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            rpc_transport_cache().lock().unwrap().remove(&port);
+            let (sent, received) = mpsc::channel();
+            thread::spawn(move || {
+                for stream in listener.incoming().take(8) {
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut first = [0_u8; 1];
+                    stream.read_exact(&mut first).unwrap();
+                    if sent.send(first[0]).is_err() {
+                        return;
+                    }
+                    if first[0] == b'P' {
+                        let mut request = BufReader::new(&mut stream);
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if request.read_line(&mut line).unwrap() == 0 || line.trim().is_empty()
+                            {
+                                break;
+                            }
+                            if let Some(value) = line.strip_prefix("Content-Length:") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                        request.read_exact(&mut vec![0; length]).unwrap();
+                        let body =
+                            r#"{"trajectorySummaries":[{"cascadeId":"fixture","stepCount":1}]}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+
+            assert!(probe_heartbeat(1, port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(cached_rpc_transport(1, port), Some(RpcTransport::PlainHttp));
+            assert!(probe_heartbeat(1, port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert!(probe_heartbeat(2, port, "test-token"));
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), 0x16);
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+            assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), b'P');
+        }
+    }
+
+    #[test]
     fn rpc_request_skips_the_plaintext_leg_once_a_port_is_known_to_speak_tls() {
         // The regression this guards: `sync` issues one RPC per session, and
         // before the transport was remembered every one of them re-attempted
         // plaintext against a TLS-only DesktopAgent, paying that leg's read
         // timeout each time.
         let (port, plaintext, tls) = serve_transport_counter();
-        remember_rpc_transport(port, RpcTransport::Https);
+        remember_rpc_transport(1, port, RpcTransport::Https);
         let connection = AntigravityConnection {
             pid: 1,
             port,
@@ -4741,7 +5023,7 @@ mod tests {
         rpc_request(&connection, "X", &serde_json::json!({})).unwrap();
 
         assert_eq!(
-            cached_rpc_transport(port),
+            cached_rpc_transport(connection.pid, port),
             Some(RpcTransport::PlainHttp),
             "a working plaintext port must be remembered, so the TLS leg is not tried later"
         );
@@ -4899,9 +5181,9 @@ mod tests {
             "GetCascadeTrajectoryGeneratorMetadata" => Some(metadata.clone()),
             _ => None,
         });
-        // The transport cache is keyed by port and outlives individual tests,
+        // The transport cache outlives individual tests,
         // so pin it rather than depend on which leg a recycled port last used.
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
 
@@ -4965,7 +5247,7 @@ mod tests {
             "GetCascadeTrajectory" => Some(trajectory.clone()),
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
 
@@ -5309,7 +5591,7 @@ mod tests {
             "GetCascadeTrajectoryGeneratorMetadata" => Some(metadata.clone()),
             _ => None, // GetCascadeTrajectory fails
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
 
@@ -5408,7 +5690,7 @@ mod tests {
             "GetCascadeTrajectory" => Some(oversized_trajectory.clone()),
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
         let summary = TrajectorySummary {
@@ -5520,7 +5802,7 @@ mod tests {
             "GetCascadeTrajectory" => Some(trajectory.clone()),
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let mut budget = TrajectoryEnrichmentBudget::new();
         let summary = TrajectorySummary {
@@ -6177,7 +6459,7 @@ mod tests {
             }
             _ => None,
         });
-        remember_rpc_transport(port, RpcTransport::PlainHttp);
+        remember_rpc_transport(1, port, RpcTransport::PlainHttp);
         let connection = enrichment_test_connection(port);
         let deadline = SyncDeadline::with_clock(DEADLINE_TEST_BUDGET, deadline_test_clock);
 
