@@ -24,8 +24,11 @@ pub mod copilot_vscode;
 pub mod crush;
 pub mod cursor;
 pub mod devin;
+pub mod devin_cloud;
 pub mod droid;
 pub mod dsh;
+pub mod empryo;
+pub mod factory_cloud;
 pub mod freebuff;
 pub mod fx;
 pub mod gemini;
@@ -59,6 +62,7 @@ pub mod prime_agent;
 pub mod proma;
 pub mod qoder;
 pub mod qwen;
+pub mod raven;
 pub mod reasonix;
 pub mod roocode;
 pub mod senpi;
@@ -196,6 +200,14 @@ pub struct UnifiedMessage {
     /// cache envelope so adding this does not change other clients' wire layout.
     #[serde(skip)]
     pub copilot_context: Option<copilot::CopilotContextProvenance>,
+    /// Gemini headless stats without proof that their tokens came from one API request.
+    /// Stored separately in the Gemini source cache.
+    #[serde(skip)]
+    pub gemini_stats_aggregate: bool,
+    /// The source did not report enough input usage to calculate a hit rate.
+    /// Stored separately in source caches for the parsers that set it.
+    #[serde(skip)]
+    pub cache_hit_rate_incomplete: bool,
     /// Where the session was working when this message was recorded. Kept out
     /// of the positional cache layout; fork-owned envelopes store it beside
     /// each entry instead.
@@ -656,6 +668,8 @@ impl UnifiedMessage {
             session_context: SessionContext::default(),
             machine_label: None,
             claude_entry_uuid: ClaudeEntryUuid::Unknown,
+            gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             billing_identity: BillingIdentity::Unknown,
             pricing_model_id: None,
             estimate_status: EstimateStatus::Unpriced,
@@ -699,8 +713,12 @@ impl UnifiedMessage {
             // per-request full-request tier boundaries cannot be inferred
             // from its token sums (#1410). Every Capy row sums a whole
             // hour or day bucket of a thread's requests, so the same holds.
-            multi_call_aggregate: (self.client == "grok" && self.message_count > 1)
-                || self.client == "capy",
+            // Devin Cloud rows are likewise UTC-day/session/model aggregates.
+            multi_call_aggregate: self.gemini_stats_aggregate
+                || (self.client == "grok" && self.message_count > 1)
+                || self.client == "capy"
+                || self.client == "devin-cloud"
+                || self.client == "factory-cloud",
         }
     }
 

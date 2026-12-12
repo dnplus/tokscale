@@ -188,6 +188,7 @@ pub struct CodexAccountInfo {
 enum CredentialSource {
     File(PathBuf),
     OpenCodeFile(PathBuf),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Keychain,
     Store(String),
 }
@@ -324,14 +325,6 @@ fn codex_store_path() -> PathBuf {
     crate::paths::get_config_dir().join("codex-credentials.json")
 }
 
-#[cfg(test)]
-fn codex_store_path_in_home(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".config")
-        .join("tokscale")
-        .join("codex-credentials.json")
-}
-
 #[derive(Debug, Clone)]
 struct CodexAccountStore {
     path: PathBuf,
@@ -346,11 +339,6 @@ impl CodexAccountStore {
 
     fn at_path(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
-    }
-
-    #[cfg(test)]
-    fn in_home(home_dir: &Path) -> Self {
-        Self::at_path(codex_store_path_in_home(home_dir))
     }
 
     fn path(&self) -> &Path {
@@ -546,6 +534,7 @@ fn read_current_credentials() -> Result<(Auth, CredentialSource)> {
         }
     }
 
+    #[cfg(target_os = "macos")]
     if let Ok(raw) = super::helpers::read_keychain("Codex Auth") {
         if let Ok(auth) = serde_json::from_str::<Auth>(&raw) {
             if auth
@@ -559,6 +548,11 @@ fn read_current_credentials() -> Result<(Auth, CredentialSource)> {
         }
     }
 
+    // Off macOS, Codex CLI's default credential store is `$CODEX_HOME/auth.json`
+    // (handled above). On Windows, its default keyring backend (`Secrets`) keeps
+    // only an encryption key in Credential Manager rather than `AuthDotJson`,
+    // and bare `"Codex Auth"` never matches `keyring`'s `{user}.{service}`
+    // `TargetName` layout.
     Err(CodexUsageError::MissingCredentials.into())
 }
 
@@ -595,7 +589,9 @@ fn persist_refreshed_tokens(source: &CredentialSource, tokens: &Tokens) {
         return;
     };
     if let Err(e) = update_account_tokens(account_id, tokens.clone()) {
-        eprintln!("warning: failed to save Codex account credentials: {e}");
+        tokscale_core::tui_signal::emit_or_defer_stderr(format!(
+            "warning: failed to save Codex account credentials: {e}"
+        ));
     }
 }
 
@@ -730,11 +726,6 @@ pub fn load_credentials_store() -> Option<CodexCredentialsStore> {
 }
 
 #[cfg(test)]
-fn load_credentials_store_from_home(home_dir: &Path) -> Option<CodexCredentialsStore> {
-    CodexAccountStore::in_home(home_dir).read()
-}
-
-#[cfg(test)]
 fn load_credentials_store_from_path(path: &Path) -> Option<CodexCredentialsStore> {
     CodexAccountStore::at_path(path).read()
 }
@@ -790,11 +781,6 @@ fn bail_on_unknown_store_version(path: &Path, content: &str) -> Result<()> {
         .into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn save_credentials_store_in_home(home_dir: &Path, store: &CodexCredentialsStore) -> Result<()> {
-    CodexAccountStore::in_home(home_dir).save(store)
 }
 
 #[cfg(test)]
@@ -2179,7 +2165,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
-    use crate::commands::usage::test_server::{spawn_server, Seen};
+    use crate::test_server::{spawn_server, Seen};
 
     fn test_store_path(tmp: &TempDir) -> PathBuf {
         tmp.path().join("codex-credentials.json")
@@ -3982,6 +3968,24 @@ mod tests {
             String::from_utf8_lossy(&auth_before),
             "refreshing a saved account must not touch the codex CLI's auth.json"
         );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    #[serial_test::serial]
+    fn non_macos_read_current_credentials_requires_auth_file_without_keychain() -> Result<()> {
+        let home = TempDir::new()?;
+        let codex_home = TempDir::new()?;
+        let _home_guard = EnvVarGuard::set_path("HOME", home.path());
+        let _userprofile_guard = EnvVarGuard::set_path("USERPROFILE", home.path());
+        let _codex_guard = EnvVarGuard::set_path("CODEX_HOME", codex_home.path());
+
+        let err = read_current_credentials().unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<CodexUsageError>(),
+            Some(CodexUsageError::MissingCredentials)
+        ));
         Ok(())
     }
 }

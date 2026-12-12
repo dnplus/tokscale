@@ -42,6 +42,26 @@ fn should_auto_sync_capy_for_report(home_dir: &Option<String>, client: &Option<S
     home_dir.is_none() && client.as_deref().is_none_or(|client| client == "capy")
 }
 
+fn should_auto_sync_devin_cloud_for_report(
+    home_dir: &Option<String>,
+    client: &Option<String>,
+) -> bool {
+    home_dir.is_none()
+        && client
+            .as_deref()
+            .is_none_or(|client| client == "devin-cloud")
+}
+
+fn should_auto_sync_factory_cloud_for_report(
+    home_dir: &Option<String>,
+    client: &Option<String>,
+) -> bool {
+    home_dir.is_none()
+        && client
+            .as_deref()
+            .is_none_or(|client| client == "factory-cloud")
+}
+
 pub fn run_report(opts: ReportOptions) -> Result<()> {
     if should_auto_sync_amp_for_report(&opts.home_dir, &opts.client) {
         if let Some(warning) = crate::amp::auto_sync() {
@@ -50,6 +70,16 @@ pub fn run_report(opts: ReportOptions) -> Result<()> {
     }
     if should_auto_sync_capy_for_report(&opts.home_dir, &opts.client) {
         if let Some(warning) = crate::capy::auto_sync_for_local_report() {
+            eprintln!("{warning}");
+        }
+    }
+    if should_auto_sync_devin_cloud_for_report(&opts.home_dir, &opts.client) {
+        if let Some(warning) = crate::devin_cloud::auto_sync_for_local_report() {
+            eprintln!("{warning}");
+        }
+    }
+    if should_auto_sync_factory_cloud_for_report(&opts.home_dir, &opts.client) {
+        if let Some(warning) = crate::factory_cloud::auto_sync_for_local_report() {
             eprintln!("{warning}");
         }
     }
@@ -1676,9 +1706,7 @@ fn compute_msg_cost(msg: &ParsedMessage, pricing: Option<&PricingService>) -> f6
         tokscale_core::pricing::warn_incomplete_pricing();
         return 0.0;
     };
-    // `parsed_to_unified` keeps client and message_count, so a Grok
-    // multi-call turn aggregate prices at base rates via its pricing
-    // context (#1410).
+    // Preserve Gemini headless and Grok turn aggregate scope when repricing.
     pricing
         .estimate_message(&tokscale_core::parsed_to_unified(msg, msg.cost))
         .cost
@@ -1782,6 +1810,7 @@ mod tests {
             reasoning: 0,
             duration_ms: None,
             message_count: 1,
+            gemini_stats_aggregate: false,
             agent: None,
             cost: 0.0,
             cost_source: CostSource::Unknown,

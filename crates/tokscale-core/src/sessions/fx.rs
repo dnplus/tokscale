@@ -360,6 +360,8 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
             copilot_context: None,
             session_context: Default::default(),
             claude_entry_uuid: Default::default(),
+            gemini_stats_aggregate: false,
+            cache_hit_rate_incomplete: false,
             machine_label: None,
         });
     }
@@ -412,6 +414,8 @@ pub fn parse_fx_file(path: &Path) -> Vec<UnifiedMessage> {
                 copilot_context: None,
                 session_context: Default::default(),
                 claude_entry_uuid: Default::default(),
+                gemini_stats_aggregate: false,
+                cache_hit_rate_incomplete: false,
                 machine_label: None,
             });
         }

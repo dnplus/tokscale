@@ -306,6 +306,46 @@ fn headless_capture_mcode_injects_stream_json_after_exec() {
     );
 }
 
+/// A tokscale-shaped flag can still reach the wrapped CLI through the `--`
+/// sentinel. `--no-spinner` is a global tokscale argument, so placed directly
+/// after the source it configures tokscale instead of the source (the
+/// already-global `--home` and `--offline` behave the same way); `--` hands it
+/// to the source verbatim.
+#[test]
+fn headless_capture_double_dash_passes_no_spinner_to_source() {
+    let fake_bin = create_fake_codex_bin();
+    let output_dir = TempDir::new().expect("failed to create output dir");
+    let output_path = output_dir.path().join("sentinel.jsonl");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let joined_path = std::env::join_paths(
+        std::iter::once(fake_bin.path().to_path_buf()).chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+
+    cargo_bin_cmd!("tokscale")
+        .env("HOME", fake_bin.path())
+        .env("TOKSCALE_FAKE_CODEX_MODE", "args")
+        .env("PATH", joined_path)
+        .args([
+            "headless",
+            "--output",
+            output_path.to_str().unwrap(),
+            "--no-auto-flags",
+            "codex",
+            "--",
+            "--no-spinner",
+            "exec",
+            "review this change",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fs::read_to_string(output_path).unwrap(),
+        "--no-spinner\nexec\nreview this change"
+    );
+}
+
 /// The parent deadline the two `fast` tests give `tokscale`, and the elapsed
 /// bound they assert against it.
 ///
@@ -1090,6 +1130,7 @@ fn cmd_with_home(tmp: &Path) -> Command {
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("HERMES_HOME")
+        .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("PRIME_AGENT_SESSION_DIR")
         .env_remove("PRIME_AGENT_CODING_AGENT_SESSION_DIR")
@@ -1139,6 +1180,7 @@ fn offline_cmd_with_home(tmp: &Path) -> Command {
         .env_remove("CODEBUFF_DATA_DIR")
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("HERMES_HOME")
+        .env_remove("RAVEN_HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("PRIME_AGENT_SESSION_DIR")
         .env_remove("PRIME_AGENT_CODING_AGENT_SESSION_DIR");
@@ -1905,7 +1947,10 @@ fn test_import_submit_dry_run_survives_cold_pricing_cache_with_local_sessions() 
     // Unpriced local session on the same (date, client) as the export: with
     // the old submission-grade scan this combination was the failure trigger.
     // `write_codex_token_session` hardcodes a 2026-01-01 timestamp, so write
-    // the 2026-05-11 session inline to land on the export's day.
+    // the 2026-05-11 session inline to land on the export's day. It sits one
+    // second after UTC midnight, so pin the bucket zone to keep it on that day
+    // from any host timezone.
+    pin_bucket_timezone(home.path(), "UTC");
     let sessions = home.path().join(".codex/sessions");
     fs::create_dir_all(&sessions).unwrap();
     fs::write(
@@ -2003,6 +2048,9 @@ fn test_import_submit_stops_when_the_local_scan_covers_every_row() {
     // overlap pass removes all of them. That must end with "Nothing left to
     // submit." and no payload, not an empty backfill POST.
     let home = TempDir::new().unwrap();
+    // The session sits one second after UTC midnight. Pin the bucket zone so
+    // it lands on the export's day from any host timezone.
+    pin_bucket_timezone(home.path(), "UTC");
     let sessions = home.path().join(".codex/sessions");
     fs::create_dir_all(&sessions).unwrap();
     fs::write(
@@ -2295,11 +2343,11 @@ fn test_tui_command_help() {
 #[test]
 fn test_headless_command_help() {
     let mut cmd = cargo_bin_cmd!("tokscale");
-    cmd.arg("headless")
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Capture subprocess output"));
+    cmd.arg("headless").arg("--help").assert().success().stdout(
+        predicate::str::contains("Capture subprocess output").and(predicate::str::contains(
+            "put -- before a leading flag both Tokscale and the source accept",
+        )),
+    );
 }
 
 #[test]
@@ -4425,6 +4473,56 @@ fn missing_codex_usage_cli_warns_without_changing_json_or_recorded_totals() {
 }
 
 #[test]
+fn missing_codex_usage_debug_distinguishes_events_on_cold_and_warm_scans() {
+    let tmp = TempDir::new().unwrap();
+    let sessions = tmp.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let activity = r#"{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}"#;
+    fs::write(
+        sessions.join("rollout-no-event.jsonl"),
+        format!("{activity}\n"),
+    )
+    .unwrap();
+    fs::write(
+        sessions.join("rollout-with-event.jsonl"),
+        format!(
+            "{activity}\n{}\n",
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#
+        ),
+    )
+    .unwrap();
+
+    for _ in 0..2 {
+        let output = cmd_with_home(tmp.path())
+            .args([
+                "--offline",
+                "--debug",
+                "monthly",
+                "--json",
+                "--no-spinner",
+                "--client",
+                "codex",
+                "--home",
+                tmp.path().to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["entries"], serde_json::json!([]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("1 without a recognized usage event"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("1 with a usage event but no supported counters"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn missing_codex_usage_cli_excludes_zero_malformed_and_openclaw_sources() {
     let activity = concat!(
         r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#,
@@ -4484,13 +4582,57 @@ fn missing_codex_usage_task_report_warns_and_excludes_injected_context() {
         fs::write(sessions.join("rollout.jsonl"), content).unwrap();
         for _ in 0..2 {
             let output = cmd_with_home(tmp.path())
-                .args(["report", "--no-summarize", "--json"])
+                .args(["report", "--no-summarize", "--json", "--client", "codex"])
                 .output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(report, serde_json::json!([]));
             assert_eq!(String::from_utf8_lossy(&output.stderr).contains("source-completeness diagnostic"), expected);
         }
+    }
+}
+
+#[test]
+fn test_hide_zero_keeps_message_counts_in_report_tables() {
+    let tmp = create_empty_fixture_dir();
+    add_zero_usage_opencode_message(tmp.path());
+    add_reasoning_only_opencode_message(tmp.path());
+
+    for (command, label) in [("models", "gpt-4o"), ("monthly", "2026-02")] {
+        let output = offline_cmd_with_home(tmp.path())
+            .args([
+                command,
+                "--hide-zero",
+                "--light",
+                "--client",
+                "opencode",
+                "--no-spinner",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut segments = stdout.split('\x1b');
+        let mut table = segments.next().unwrap_or_default().to_owned();
+        for segment in segments {
+            if let Some((_, text)) = segment.split_once('m') {
+                table.push_str(text);
+            }
+        }
+        let row = |label| {
+            table
+                .lines()
+                .filter_map(|line| line.strip_prefix('│')?.strip_suffix('│'))
+                .rfind(|line| line.split('│').any(|cell| cell.trim() == label))
+                .and_then(|line| line.rsplit('│').next())
+                .map(str::trim)
+        };
+        assert_eq!(row(label), Some("1"), "{command}: {table}");
+        assert_eq!(row("Total"), Some("2"), "{command}: {table}");
     }
 }
 
@@ -4526,6 +4668,7 @@ fn test_monthly_v2_outputs_reasoning_in_json_and_table() {
         .assert()
         .success()
         .stdout(predicate::str::contains("2026-02"))
+        .stdout(predicate::str::contains("Msgs"))
         // With no input/output/cache tokens, this finite Cost/1M value proves
         // the table's token total includes the 321 reasoning tokens.
         .stdout(predicate::str::contains("$100.00/M"));
@@ -5233,6 +5376,7 @@ fn test_models_group_by_machine_model_table_shows_a_machine_column() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Machine"))
+        .stdout(predicate::str::contains("Msgs"))
         .stdout(predicate::str::contains("steven"))
         .stdout(predicate::str::contains("local"));
 }
@@ -6356,6 +6500,22 @@ fn test_graph_empty_contributions() {
 
 // ── No-spinner flag tests ──────────────────────────────────────────────────
 
+/// `tokscale tui` drives the alternate screen through a raw-mode terminal. With
+/// piped stdio it must explain that instead of failing with a bare errno such as
+/// "No such device or address (os error 6)".
+#[test]
+fn test_tui_without_a_terminal_reports_a_usage_error() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .arg("tui")
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("interactive terminal")
+                .and(predicate::str::contains("--light or --json")),
+        );
+}
+
 #[test]
 fn test_models_no_spinner_flag() {
     let tmp = create_temp_fixture_dir();
@@ -6370,6 +6530,27 @@ fn test_graph_no_spinner_flag() {
     let tmp = create_temp_fixture_dir();
     cmd_with_home(tmp.path())
         .args(["graph", "--client", "opencode", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+/// `--no-spinner` is documented for agents and scripts, which usually append
+/// flags to the subcommand. It must be accepted there for every command, not
+/// just the report commands that declared it locally.
+#[test]
+fn test_clients_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["clients", "--no-spinner"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_usage_no_spinner_flag_after_subcommand() {
+    let tmp = create_temp_fixture_dir();
+    cmd_with_home(tmp.path())
+        .args(["usage", "--light", "--no-spinner"])
         .assert()
         .success();
 }
@@ -7403,6 +7584,41 @@ fn test_models_with_client_filter_gjc() {
         has_sonnet,
         "expected claude-sonnet-4 in gjc entries; got: {entries:?}"
     );
+}
+
+#[test]
+fn test_client_raven_uses_relocated_home() {
+    let tmp = TempDir::new().unwrap();
+    let raven_home = tmp.path().join("relocated");
+    let telemetry = raven_home.join("telemetry");
+    fs::create_dir_all(&telemetry).unwrap();
+    fs::write(
+        telemetry.join("usage-2026-11-23.jsonl"),
+        r#"{"ts":"2026-11-23T12:00:00Z","schema_version":2,"model":"gpt-5","input_tokens":60,"output_tokens":40,"cache_read_tokens":30,"cache_write_tokens":10,"reasoning_tokens":10,"cost_usd":0,"session_key":"fixture"}"#,
+    )
+    .unwrap();
+
+    let output = offline_cmd_with_home(tmp.path())
+        .env("RAVEN_HOME", &raven_home)
+        .args([
+            "--offline",
+            "models",
+            "--client",
+            "raven",
+            "--json",
+            "--no-spinner",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["client"], "raven");
+    assert_eq!(entries[0]["output"], 30);
+    assert_eq!(entries[0]["reasoning"], 10);
 }
 
 #[test]
@@ -8878,6 +9094,18 @@ fn test_extra_target_with_an_unsafe_url_is_skipped() {
         .exists());
 }
 
+fn pricing_cmd(tmp: &Path) -> Command {
+    let mut cmd = cmd_with_home(tmp);
+    // Redirect scanners that read the AppData environment variables. Windows
+    // known-folder lookups can still contribute rows from other clients.
+    #[cfg(windows)]
+    cmd.env("APPDATA", tmp.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", tmp.join("AppData/Local"));
+    // The parallel Windows suite can delay child startup under load.
+    cmd.timeout(Duration::from_secs(30));
+    cmd
+}
+
 #[test]
 fn billing_custom_cli_is_offline_and_keeps_old_source_flag() {
     let tmp = TempDir::new().unwrap();
@@ -8885,8 +9113,7 @@ fn billing_custom_cli_is_offline_and_keeps_old_source_flag() {
     fs::create_dir_all(&config).unwrap();
     fs::write(config.join("custom-pricing.json"),r#"{"models":{"atlas":{"input_cost_per_million_tokens":9}},"provider_overrides":[{"provider_id":" Vertex ","model_id":"atlas","pricing":{"input_cost_per_million_tokens":2}}]}"#).unwrap();
     for source_flag in ["--source", "--provider"] {
-        let output = cmd_with_home(tmp.path())
-            .timeout(Duration::from_secs(10))
+        let output = pricing_cmd(tmp.path())
             .args([
                 "pricing",
                 "atlas",
@@ -8908,7 +9135,7 @@ fn billing_custom_cli_is_offline_and_keeps_old_source_flag() {
         assert_eq!(value["pricing"]["inputCostPerToken"], 0.000002);
         assert_eq!(value["missingRates"], serde_json::json!(["output"]));
     }
-    let output = cmd_with_home(tmp.path())
+    let output = pricing_cmd(tmp.path())
         .args([
             "pricing",
             "atlas",
@@ -8924,7 +9151,7 @@ fn billing_custom_cli_is_offline_and_keeps_old_source_flag() {
         .clone();
     let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(value["scope"], "global");
-    cmd_with_home(tmp.path())
+    pricing_cmd(tmp.path())
         .args([
             "pricing",
             "validate-overrides",
@@ -8934,7 +9161,7 @@ fn billing_custom_cli_is_offline_and_keeps_old_source_flag() {
         ])
         .assert()
         .success();
-    let output = cmd_with_home(tmp.path())
+    let output = pricing_cmd(tmp.path())
         .args(["pricing", "list-overrides", "--json", "--no-spinner"])
         .assert()
         .success()
@@ -8959,7 +9186,7 @@ fn billing_label_does_not_change_catalog_resolution() {
         Some("models.dev"),
     ] {
         let lookup = |billing: Option<&str>| {
-            let mut command = cmd_with_home(tmp.path());
+            let mut command = pricing_cmd(tmp.path());
             command.args(["pricing", model, "--json", "--no-spinner"]);
             if let Some(source) = source {
                 command.args(["--source", source]);
@@ -8967,13 +9194,7 @@ fn billing_label_does_not_change_catalog_resolution() {
             if let Some(billing) = billing {
                 command.args(["--billing-provider", billing]);
             }
-            let output = command
-                .timeout(Duration::from_secs(10))
-                .assert()
-                .success()
-                .get_output()
-                .stdout
-                .clone();
+            let output = command.assert().success().get_output().stdout.clone();
             serde_json::from_slice::<serde_json::Value>(&output).unwrap()
         };
         let baseline = lookup(None);
@@ -9097,9 +9318,22 @@ fn create_request_tier_pricing_explain_fixture() -> TempDir {
     tmp
 }
 
+fn pricing_explain_fixture_cmd(tmp: &Path) -> Command {
+    let mut cmd = pricing_cmd(tmp);
+    cmd.args(["pricing", "explain", "--no-spinner"]);
+    cmd
+}
+
 #[test]
 fn pricing_explain_names_submission_safety_gap_in_json_and_text() {
     let tmp = TempDir::new().unwrap();
+    write_codex_token_session(
+        &tmp.path().join(".codex/sessions"),
+        "unrelated-session.jsonl",
+        "pricing-fixture-unrelated",
+        1,
+        1,
+    );
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -9129,35 +9363,40 @@ fn pricing_explain_names_submission_safety_gap_in_json_and_text() {
         .to_string(),
     )
     .unwrap();
-    let output = cmd_with_home(tmp.path())
-        .args(["pricing", "explain", "--json", "--no-spinner"])
+    let output = pricing_explain_fixture_cmd(tmp.path())
+        .arg("--json")
         .assert()
         .success()
         .get_output()
         .stdout
         .clone();
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
+    assert!(rows
+        .iter()
+        .any(|row| row["client"] == "codex" && row["rawModelId"] == "pricing-fixture-unrelated"));
+    rows.retain(|row| row["client"] == "opencode");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["coverage"], false);
     assert_eq!(
         rows[0]["submissionSafetyGap"],
         "unverified_provider_identity"
     );
-    cmd_with_home(tmp.path())
-        .args(["pricing", "explain", "--no-spinner"])
+    pricing_explain_fixture_cmd(tmp.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "submission_safety_gap=unverified_provider_identity",
-        ));
+        .stdout(
+            predicate::str::is_match(
+                r"(?m)^opencode / atlas-chat .*submission_safety_gap=unverified_provider_identity",
+            )
+            .unwrap(),
+        );
 }
 
 #[test]
 fn pricing_explain_names_request_tier_gaps_in_json_and_text() {
     let tmp = create_request_tier_pricing_explain_fixture();
-    let output = cmd_with_home(tmp.path())
-        .timeout(Duration::from_secs(10))
-        .args(["pricing", "explain", "--json", "--no-spinner"])
+    let output = pricing_explain_fixture_cmd(tmp.path())
+        .arg("--json")
         .output()
         .unwrap();
     assert!(
@@ -9165,7 +9404,8 @@ fn pricing_explain_names_request_tier_gaps_in_json_and_text() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    rows.retain(|row| row["client"] == "claude");
     assert_eq!(rows.len(), 2);
 
     let long = rows
@@ -9190,25 +9430,28 @@ fn pricing_explain_names_request_tier_gaps_in_json_and_text() {
         serde_json::json!(["cache_write_1h_tier"])
     );
 
-    cmd_with_home(tmp.path())
-        .timeout(Duration::from_secs(10))
-        .args(["pricing", "explain", "--no-spinner"])
+    pricing_explain_fixture_cmd(tmp.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("claude-haiku-5-5 billing=unknown"))
-        .stdout(predicate::str::contains(
-            "uncovered=input_long_context_tier,output_long_context_tier",
-        ))
-        .stdout(predicate::str::contains("claude-haiku-5.5 billing=unknown"))
-        .stdout(predicate::str::contains("uncovered=cache_write_1h_tier"));
+        .stdout(
+            predicate::str::is_match(
+                r"(?m)^claude / claude-haiku-5-5 billing=unknown .*uncovered=input_long_context_tier,output_long_context_tier",
+            )
+            .unwrap(),
+        )
+        .stdout(
+            predicate::str::is_match(
+                r"(?m)^claude / claude-haiku-5\.5 billing=unknown .*uncovered=cache_write_1h_tier",
+            )
+            .unwrap(),
+        );
 }
 
 #[test]
 fn billing_explain_rejects_unknown_and_blank_filters() {
     let tmp = create_billing_explain_fixture();
     for provider in ["unknown", " UnKnOwN ", "", " \t\n "] {
-        let output = cmd_with_home(tmp.path())
-            .timeout(Duration::from_secs(10))
+        let output = pricing_cmd(tmp.path())
             .args([
                 "pricing",
                 "explain",
@@ -9234,8 +9477,7 @@ fn billing_explain_rejects_unknown_and_blank_filters() {
 #[test]
 fn billing_explain_known_filter_is_exact_and_normalized() {
     let tmp = create_billing_explain_fixture();
-    let output = cmd_with_home(tmp.path())
-        .timeout(Duration::from_secs(10))
+    let output = pricing_cmd(tmp.path())
         .args(["pricing", "explain", "--json", "--no-spinner"])
         .assert()
         .success()
@@ -9255,8 +9497,7 @@ fn billing_explain_known_filter_is_exact_and_normalized() {
         ("google", None),
         ("no-such-channel", None),
     ] {
-        let output = cmd_with_home(tmp.path())
-            .timeout(Duration::from_secs(10))
+        let output = pricing_cmd(tmp.path())
             .args([
                 "pricing",
                 "explain",

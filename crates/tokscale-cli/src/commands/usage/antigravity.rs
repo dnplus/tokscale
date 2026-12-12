@@ -1,8 +1,9 @@
 //! Antigravity subscription quota.
 //!
-//! Prefer the running language server. The Antigravity CLI (`agy`) and IDE both
-//! run a language server that holds the OAuth token, calls Google Code Assist,
-//! caches the answer, and exposes it over a loopback Connect-RPC endpoint:
+//! The Antigravity CLI (`agy`) and IDE both run a language server that holds the
+//! OAuth token, calls Google Code Assist, caches the answer, and exposes it
+//! over a loopback Connect-RPC endpoint. `/usage` inside the CLI reads exactly
+//! that:
 //!
 //! ```text
 //! POST http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary
@@ -12,27 +13,28 @@
 //!
 //! Antigravity language server v1.5.3+ enforces CSRF token validation across
 //! Connect-RPC endpoints, including `RetrieveUserQuotaSummary`, via the
-//! `X-Codeium-Csrf-Token` header. Tokscale supplies this token from the
-//! candidate connection metadata (for IDE processes), the active
-//! `ANTIGRAVITY_CSRF_TOKEN` environment variable, or a recorded session
-//! environment file (`active_session.env`) populated by session lifecycle hooks.
-//! Older language server versions that do not require a CSRF token continue
-//! to be supported when no token is present.
+//! `X-Codeium-Csrf-Token` header. `agy` injects `ANTIGRAVITY_CSRF_TOKEN` and
+//! `ANTIGRAVITY_LS_ADDRESS` into agent shell commands (not into `hooks.json`
+//! lifecycle hooks), so Tokscale resolves the token from IDE process metadata,
+//! `ANTIGRAVITY_CSRF_TOKEN` / `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_LS_PORT`
+//! environment variables, or a recorded session file (`active_session.env` /
+//! `ANTIGRAVITY_SESSION_FILE`, synced automatically after a verified environment
+//! fetch). When a loopback language server rejects requests with HTTP 401
+//! Connect-RPC CSRF authentication and no other source succeeds,
+//! [`has_credentials`] admits the provider so [`fetch_all`] surfaces an
+//! actionable diagnostic instead of hiding Antigravity. Older language server
+//! versions that do not require a CSRF token continue to be supported when no
+//! token is present. When RPC discovery returns no quota, the official CLI can
+//! provide the same model-group data through its structured `/usage` output.
 //!
-//! When no language server answers, fall back to
-//! `agy --print /usage --output-format json`. That command uses the CLI's own
-//! login at `~/.gemini/antigravity-cli/antigravity-oauth-token` on Linux and
-//! macOS, or the legacy `~/.gemini/oauth_creds.json`, and returns the same
-//! group/bucket shape. `GEMINI_CLI_HOME` overrides `~/.gemini` for both files
-//! and CLI logs. Tokscale checks only file existence: it never reads, refreshes,
-//! or rewrites these credentials or calls Google APIs directly. The `agy`
-//! command owns token refresh and writes tokens back in its own format.
-//!
-//! Calling Google's `cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
-//! directly was tried first and rejected: authentication succeeds, but a
-//! `GEMINI_CLI` client identity is answered with `UNSUPPORTED_CLIENT` /
-//! `SUBSCRIPTION_REQUIRED` now that individual users have been migrated to
-//! Antigravity.
+//! When no language server answers and `agy` cannot return quota, the final
+//! fallback reads Code Assist directly with the access token `agy` saved.
+//! It uses the Antigravity desktop User-Agent, looks up the account project
+//! with `loadCodeAssist`, then reads `retrieveUserQuotaSummary` from
+//! `daily-cloudcode-pa.googleapis.com`. An earlier `retrieveUserQuota` call
+//! identifying as `GEMINI_CLI` was rejected for Antigravity subscriptions.
+//! The direct response uses the same `groups` shape without the RPC envelope.
+//! Tokscale never refreshes the saved token.
 //!
 //! Antigravity meters quota **per model group** — Gemini models share one
 //! weekly and one five-hour limit, Claude and GPT models share another — so
@@ -44,11 +46,12 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use super::{UsageAccount, UsageMetric, UsageOutput};
 
@@ -71,7 +74,7 @@ const RPC_PATH: &str = "/exa.language_server_pb.LanguageServerService/RetrieveUs
 /// without Antigravity never approaches this, and a port that accepts and then
 /// goes quiet is waited on once for the round rather than once per candidate.
 ///
-/// A *round*, not the whole of discovery. [`discover_quota`] has two candidate
+/// A *round*, not the whole of discovery. [`discover_quota_outcome`] has two candidate
 /// sources and each gets its own round, computed when that round starts, so
 /// the requests can cost twice this in total. One instant shared across both
 /// was worse than that arithmetic: a first source that spent it handed the
@@ -104,12 +107,28 @@ const RPC_PATH: &str = "/exa.language_server_pb.LanguageServerService/RetrieveUs
 /// deadline before believing the older answer, which is the worst case one
 /// stalled candidate already costs.
 const DISCOVERY_ROUND_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a failed `agy` quota run is reused instead of spawning `agy` again.
+/// Matches the TUI's remote-stats retry interval.
+const AGY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 // ── Wire format ──
 
 #[derive(Debug, Deserialize)]
 struct QuotaSummaryEnvelope {
     response: QuotaSummary,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageOutput {
+    status: String,
+    command: AgyUsageCommand,
+}
+
+#[derive(Deserialize)]
+struct AgyUsageCommand {
+    name: String,
+    data: QuotaSummary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,7 +139,7 @@ struct QuotaSummary {
 
 #[derive(Debug, Deserialize)]
 struct QuotaGroup {
-    #[serde(rename = "displayName", default)]
+    #[serde(rename = "displayName", alias = "name", default)]
     display_name: String,
     #[serde(default)]
     buckets: Vec<QuotaBucket>,
@@ -128,37 +147,43 @@ struct QuotaGroup {
 
 #[derive(Debug, Deserialize)]
 struct QuotaBucket {
-    #[serde(rename = "displayName", default)]
+    #[serde(rename = "displayName", alias = "name", default)]
     display_name: String,
     /// `"weekly"` or `"5h"`.
     #[serde(default)]
     window: Option<String>,
     /// Fraction **remaining**, 0.0 to 1.0 — not the fraction used.
-    #[serde(rename = "remainingFraction", default)]
+    #[serde(rename = "remainingFraction", alias = "remaining_fraction", default)]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime", default)]
+    #[serde(rename = "resetTime", alias = "reset_time", default)]
     reset_time: Option<String>,
 }
 
 // ── Provider interface ──
 
-/// Whether quota can be read right now.
-///
-/// Prefer a language server that answers a quota request. When that
-/// probe finds nothing, admit the CLI fallback when `agy` can be resolved and
-/// either the agy login file or legacy `oauth_creds.json` exists in Gemini home.
-/// The file check is cheap; the CLI itself is only spawned in [`fetch_all`].
+/// Admits the provider if `agy` is installed, a loopback RPC server answers
+/// (including when it asks for CSRF authentication), or a saved sign-in has
+/// an unexpired access token. This gate never sends the token to Code Assist.
 pub fn has_credentials() -> bool {
+    agy_executable().is_some() || has_rpc_quota() || saved_access_token().is_some()
+}
+
+fn has_rpc_quota() -> bool {
     off_caller_runtime(|| {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         else {
-            return agy_cli_available();
+            return false;
         };
-        rt.block_on(async { discover_quota().await.is_some() || agy_cli_available() })
+        rt.block_on(async {
+            matches!(
+                discover_quota_outcome().await,
+                DiscoveryOutcome::Found(_) | DiscoveryOutcome::CsrfAuthRequired { .. }
+            )
+        })
     })
-    .unwrap_or_else(|_| agy_cli_available())
+    .unwrap_or(false)
 }
 
 pub fn fetch_all() -> Result<Vec<UsageOutput>> {
@@ -168,206 +193,165 @@ pub fn fetch_all() -> Result<Vec<UsageOutput>> {
             .build()?;
 
         rt.block_on(async {
-            if let Some(summary) = discover_quota().await {
-                if summary.groups.is_empty() {
-                    anyhow::bail!("Antigravity is running but not signed in");
-                }
-                return Ok(outputs_from_summary(summary, Some("language-server")));
+            let outcome = discover_quota_outcome().await;
+            let summary =
+                quota_with_discovery_fallback(outcome, agy_executable().as_deref(), direct_quota())
+                    .await?;
+
+            if summary.groups.is_empty() {
+                anyhow::bail!("Antigravity is running but not signed in");
             }
 
-            let summary = fetch_via_agy_cli().context(
-                "Antigravity language server has no quota and `agy --print /usage` failed. \
-                 Run `agy` and sign in, then retry.",
-            )?;
-            if summary.groups.is_empty() {
-                anyhow::bail!("Antigravity CLI returned no quota groups");
-            }
-            Ok(outputs_from_summary(summary, Some("cli")))
+            Ok(summary.groups.into_iter().map(output_for_group).collect())
         })
     })
     .unwrap_or_else(|_| Err(anyhow::anyhow!("Antigravity usage worker thread panicked")))
 }
 
-fn outputs_from_summary(
-    summary: QuotaSummary,
-    credential_source: Option<&str>,
-) -> Vec<UsageOutput> {
-    summary
-        .groups
-        .into_iter()
-        .map(|group| {
-            let mut output = output_for_group(group);
-            output.credential_source = credential_source.map(str::to_string);
-            output
-        })
-        .collect()
+fn agy_executable() -> Option<PathBuf> {
+    agy_executable_in(&std::env::var_os("PATH")?)
 }
 
-const AGY_CLI_TIMEOUT: Duration = Duration::from_secs(35);
-
-fn gemini_home() -> Option<PathBuf> {
-    std::env::var_os("GEMINI_CLI_HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| tokscale_core::paths::home_dir().map(|home| home.join(".gemini")))
-}
-
-fn agy_cli_available() -> bool {
-    agy_cli_available_with(resolve_agy_bin)
-}
-
-fn agy_cli_available_with(resolve_bin: impl FnOnce() -> Option<PathBuf>) -> bool {
-    gemini_home().is_some_and(|home| {
-        home.join("antigravity-cli/antigravity-oauth-token")
-            .is_file()
-            || home.join("oauth_creds.json").is_file()
-    }) && resolve_bin().is_some()
-}
-
-fn resolve_agy_bin() -> Option<PathBuf> {
-    #[cfg(unix)]
-    let fallbacks = {
-        let mut fallbacks = Vec::new();
-        if let Some(home) = tokscale_core::paths::home_dir() {
-            fallbacks.push(home.join(".local/bin/agy"));
-        }
-        fallbacks.push(PathBuf::from("/opt/homebrew/bin/agy"));
-        fallbacks.push(PathBuf::from("/usr/local/bin/agy"));
-        fallbacks
-    };
-    #[cfg(not(unix))]
-    let fallbacks = Vec::new();
-    resolve_agy_bin_with_fallbacks(fallbacks)
-}
-
-fn resolve_agy_bin_with_fallbacks(fallbacks: Vec<PathBuf>) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("TOKSCALE_AGY_BIN") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("agy");
-            if candidate.is_file() {
-                return Some(candidate);
+fn agy_executable_in(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    std::env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            let Ok(metadata) = path.metadata() else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
             }
-            #[cfg(windows)]
+            #[cfg(unix)]
             {
-                let exe = dir.join("agy.exe");
-                if exe.is_file() {
-                    return Some(exe);
-                }
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
             }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+}
+/// Preserve the existing RPC → agy order. Only when discovery finds no server
+/// and agy is unavailable or fails may Code Assist use a saved sign-in. A
+/// signed-out RPC reply or a CSRF rejection does not authorize switching to
+/// a saved sign-in whose account might differ from the running server's.
+async fn quota_with_discovery_fallback(
+    outcome: DiscoveryOutcome,
+    agy: Option<&Path>,
+    direct: impl std::future::Future<Output = Result<Option<QuotaSummary>>>,
+) -> Result<QuotaSummary> {
+    let allow_direct = matches!(outcome, DiscoveryOutcome::NotFound);
+    let local = match (outcome, agy) {
+        (DiscoveryOutcome::Found(summary), _) if !summary.groups.is_empty() => Ok(summary),
+        (outcome, Some(agy)) => fetch_cli_quota_with_backoff(agy).await.map_err(|cli_err| {
+            if let DiscoveryOutcome::CsrfAuthRequired { port } = outcome {
+                anyhow::anyhow!(csrf_auth_required_message(port))
+            } else {
+                cli_err
+            }
+        }),
+        (DiscoveryOutcome::Found(summary), None) => Ok(summary),
+        (DiscoveryOutcome::CsrfAuthRequired { port }, None) => {
+            Err(anyhow::anyhow!(csrf_auth_required_message(port)))
         }
+        (DiscoveryOutcome::NotFound, None) => Err(anyhow::anyhow!(
+            "Antigravity language server is not running"
+        )),
+    };
+    match local {
+        Err(local_error) if allow_direct => direct.await?.ok_or(local_error),
+        result => result,
     }
-    fallbacks.into_iter().find(|path| path.is_file())
 }
 
-/// `agy --print /usage --output-format json` envelope (snake_case wire fields).
-#[derive(Debug, Deserialize)]
-struct AgyPrintEnvelope {
-    command: Option<AgyPrintCommand>,
+type AgyFailures =
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, String)>>;
+
+/// The last failed `agy` quota run per executable. With `agy` on PATH but no
+/// signed-in session, every refresh would otherwise spawn it again.
+fn agy_failures() -> &'static AgyFailures {
+    static FAILURES: std::sync::OnceLock<AgyFailures> = std::sync::OnceLock::new();
+    FAILURES.get_or_init(Default::default)
 }
 
-#[derive(Debug, Deserialize)]
-struct AgyPrintCommand {
-    data: Option<AgyPrintData>,
+/// Run `agy` for quota unless it failed within [`AGY_RETRY_INTERVAL`], in
+/// which case that failure is reported again without spawning it.
+async fn fetch_cli_quota_with_backoff(agy: &Path) -> Result<QuotaSummary> {
+    let recent_failure = agy_failures()
+        .lock()
+        .ok()
+        .and_then(|failures| failures.get(agy).cloned())
+        .filter(|(at, _)| at.elapsed() < AGY_RETRY_INTERVAL);
+    if let Some((_, message)) = recent_failure {
+        anyhow::bail!(message);
+    }
+
+    let result = fetch_cli_quota(agy, AGY_QUOTA_TIMEOUT).await;
+    if let Ok(mut failures) = agy_failures().lock() {
+        match &result {
+            Ok(_) => failures.remove(agy),
+            Err(error) => failures.insert(
+                agy.to_path_buf(),
+                (std::time::Instant::now(), format!("{error:#}")),
+            ),
+        };
+    }
+    result
 }
 
-#[derive(Debug, Deserialize)]
-struct AgyPrintData {
-    #[serde(default)]
-    groups: Vec<AgyPrintGroup>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AgyPrintGroup {
-    name: String,
-    #[serde(default)]
-    buckets: Vec<AgyPrintBucket>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AgyPrintBucket {
-    name: Option<String>,
-    window: Option<String>,
-    remaining_fraction: Option<f64>,
-    reset_time: Option<String>,
-}
-
-fn parse_agy_print_usage(stdout: &[u8]) -> Result<QuotaSummary> {
-    let envelope: AgyPrintEnvelope =
-        serde_json::from_slice(stdout).context("Antigravity CLI usage was not JSON")?;
-    let groups = envelope
-        .command
-        .and_then(|command| command.data)
-        .map(|data| data.groups)
-        .unwrap_or_default();
-    Ok(QuotaSummary {
-        groups: groups
-            .into_iter()
-            .map(|group| QuotaGroup {
-                display_name: group.name,
-                buckets: group
-                    .buckets
-                    .into_iter()
-                    .map(|bucket| QuotaBucket {
-                        display_name: bucket.name.unwrap_or_default(),
-                        window: bucket.window,
-                        remaining_fraction: bucket.remaining_fraction,
-                        reset_time: bucket.reset_time,
-                    })
-                    .collect(),
-            })
-            .collect(),
-    })
-}
-
-fn fetch_via_agy_cli() -> Result<QuotaSummary> {
-    let agy = resolve_agy_bin().context("agy was not found; install it or set TOKSCALE_AGY_BIN")?;
-    let mut child = Command::new(agy)
-        .args([
-            "--print",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            "30s",
-        ])
-        .stdin(Stdio::null())
+async fn fetch_cli_quota(agy: &Path, timeout: Duration) -> Result<QuotaSummary> {
+    let log_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = tokio::process::Command::new(agy);
+    cmd.args([
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--log-file",
+        log_sink,
+    ]);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .context("failed to spawn agy --print /usage")?;
-
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut stdout = Vec::new();
-                if let Some(mut pipe) = child.stdout.take() {
-                    pipe.read_to_end(&mut stdout)
-                        .context("failed to read agy usage stdout")?;
-                }
-                if !status.success() {
-                    anyhow::bail!("agy --print /usage failed with {status}");
-                }
-                return parse_agy_print_usage(&stdout);
-            }
-            Ok(None) if started.elapsed() >= AGY_CLI_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                anyhow::bail!("agy --print /usage timed out after {AGY_CLI_TIMEOUT:?}");
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                let _ = child.kill();
-                return Err(error).context("waiting for agy --print /usage");
-            }
-        }
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let mut child = cmd
+        .spawn()
+        .context("could not start agy for Antigravity quota")?;
+
+    let output = tokio::time::timeout(timeout, async {
+        let stdout = child.stdout.take().context("agy stdout is unavailable")?;
+        let mut output = Vec::new();
+        stdout
+            .take(MAX_QUOTA_BODY_BYTES as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .context("could not read agy quota output")?;
+        anyhow::ensure!(
+            output.len() <= MAX_QUOTA_BODY_BYTES,
+            "agy quota output is too large"
+        );
+        let status = child.wait().await.context("could not wait for agy")?;
+        anyhow::ensure!(status.success(), "agy quota command failed ({status})");
+        Ok::<_, anyhow::Error>(output)
+    })
+    .await
+    .context("agy quota command timed out")??;
+
+    let payload: AgyUsageOutput =
+        serde_json::from_slice(&output).context("could not parse agy quota JSON")?;
+    anyhow::ensure!(
+        payload.status == "SUCCESS" && payload.command.name == "usage",
+        "agy did not return a successful quota response"
+    );
+    Ok(payload.command.data)
 }
 
 /// Run `work` on a dedicated OS thread, off whatever runtime the caller is on.
@@ -453,7 +437,8 @@ fn metric(bucket: QuotaBucket) -> Option<UsageMetric> {
             .unwrap_or(bucket.display_name),
         used_percent: 100.0 - remaining,
         remaining_percent: remaining,
-        remaining_label: None,
+        // One decimal keeps "100.0% left" inside the light-mode column.
+        remaining_label: Some(format!("{remaining:.1}% left")),
         resets_at: bucket.reset_time,
     })
 }
@@ -480,7 +465,7 @@ const MAX_QUOTA_BODY_BYTES: usize = 1024 * 1024;
 /// clone to each request is free.
 ///
 /// Built only once a round has a candidate to send to -- see
-/// [`race_for_quota`], which returns before reaching here on an empty list.
+/// [`race_for_quota_outcome`], which returns before reaching here on an empty list.
 ///
 /// `round` is the budget of the round this client serves,
 /// [`DISCOVERY_ROUND_TIMEOUT`] in production. It is handed in rather than read
@@ -570,6 +555,10 @@ impl From<Option<String>> for TargetCsrfToken {
 pub(crate) struct CandidateTarget {
     pub(crate) port: u16,
     pub(crate) csrf_token: TargetCsrfToken,
+    /// The port already answered over TLS (see
+    /// [`crate::antigravity::RpcTransport`]), so the quota request goes there
+    /// too: plaintext to a TLS-only `agy` port makes it log an error.
+    pub(crate) https: bool,
 }
 
 impl From<u16> for CandidateTarget {
@@ -577,6 +566,7 @@ impl From<u16> for CandidateTarget {
         Self {
             port,
             csrf_token: TargetCsrfToken::Fallback,
+            https: false,
         }
     }
 }
@@ -586,6 +576,7 @@ impl From<(u16, Option<String>)> for CandidateTarget {
         Self {
             port,
             csrf_token: csrf_token.into(),
+            https: false,
         }
     }
 }
@@ -595,21 +586,111 @@ impl From<(u16, &str)> for CandidateTarget {
         Self {
             port,
             csrf_token: TargetCsrfToken::Token(csrf_token.to_string()),
+            https: false,
         }
     }
 }
 
 impl From<(u16, TargetCsrfToken)> for CandidateTarget {
     fn from((port, csrf_token): (u16, TargetCsrfToken)) -> Self {
-        Self { port, csrf_token }
+        Self {
+            port,
+            csrf_token,
+            https: false,
+        }
     }
 }
 
-async fn call_rpc(
-    client: reqwest::Client,
-    port: u16,
-    csrf_token: TargetCsrfToken,
-) -> Result<QuotaSummary> {
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+#[derive(Debug, Deserialize)]
+struct ConnectErrorEnvelope {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+enum RpcOutcome {
+    Summary(QuotaSummary),
+    CsrfAuthRequired,
+    Unavailable,
+}
+
+enum RoundOutcome {
+    Found(CandidateTarget, QuotaSummary),
+    CsrfAuthRequired { port: u16 },
+    None,
+}
+
+#[derive(Debug)]
+enum DiscoveryOutcome {
+    Found(QuotaSummary),
+    CsrfAuthRequired { port: u16 },
+    NotFound,
+}
+
+fn is_csrf_auth_error(status: reqwest::StatusCode, body: &str) -> bool {
+    if status != reqwest::StatusCode::UNAUTHORIZED {
+        return false;
+    }
+    serde_json::from_str::<ConnectErrorEnvelope>(body)
+        .ok()
+        .is_some_and(|err| {
+            err.code.eq_ignore_ascii_case("unauthenticated")
+                && err.message.to_ascii_lowercase().contains("csrf token")
+        })
+}
+
+fn csrf_auth_required_message(port: u16) -> String {
+    format!("Set ANTIGRAVITY_CSRF_TOKEN or run via agy agent (CSRF 401 on port {port})")
+}
+
+/// Ask one candidate, over TLS when detection already saw its port answer
+/// that way (see [`CandidateTarget::https`]).
+async fn probe_target(client: reqwest::Client, target: &CandidateTarget) -> RpcOutcome {
+    if target.https {
+        return probe_https_rpc(target).await;
+    }
+    probe_rpc(client, target.port, target.csrf_token.clone()).await
+}
+
+/// The quota request over the loopback TLS client the IDE RPC path uses,
+/// for a port known to speak only TLS. Detected targets always carry a token.
+async fn probe_https_rpc(target: &CandidateTarget) -> RpcOutcome {
+    let csrf_token = match &target.csrf_token {
+        TargetCsrfToken::Token(token) => token.clone(),
+        TargetCsrfToken::Unauthenticated => String::new(),
+        TargetCsrfToken::Fallback => resolve_csrf_token(None).unwrap_or_default(),
+    };
+    let connection = crate::antigravity::AntigravityConnection {
+        pid: 0,
+        port: target.port,
+        csrf_token,
+        fingerprint: format!("port:{}", target.port),
+    };
+    let method = RPC_PATH.rsplit('/').next().unwrap_or_default();
+    // `https_rpc_request` blocks on its own runtime thread.
+    let response = tokio::task::spawn_blocking(move || {
+        crate::antigravity::https_rpc_request(
+            &connection,
+            method,
+            &serde_json::json!({}),
+            DISCOVERY_ROUND_TIMEOUT,
+        )
+    })
+    .await;
+    match response
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|value| serde_json::from_value::<QuotaSummaryEnvelope>(value).ok())
+    {
+        Some(envelope) => RpcOutcome::Summary(envelope.response),
+        None => RpcOutcome::Unavailable,
+    }
+}
+
+async fn probe_rpc(client: reqwest::Client, port: u16, csrf_token: TargetCsrfToken) -> RpcOutcome {
     let mut request = client
         .post(format!("http://127.0.0.1:{port}{RPC_PATH}"))
         // Connect-RPC rejects the request without this header.
@@ -625,15 +706,48 @@ async fn call_rpc(
         request = request.header("X-Codeium-Csrf-Token", token);
     }
 
-    let response = request
-        .json(&serde_json::json!({}))
-        .send()
-        .await?
-        .error_for_status()?;
-    let body =
-        crate::antigravity::read_reqwest_response_with_cap(response, MAX_QUOTA_BODY_BYTES).await?;
-    let envelope: QuotaSummaryEnvelope = serde_json::from_str(&body)?;
-    Ok(envelope.response)
+    let Ok(response) = request.json(&serde_json::json!({})).send().await else {
+        return RpcOutcome::Unavailable;
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        let Ok(body) =
+            crate::antigravity::read_reqwest_response_with_cap(response, MAX_ERROR_BODY_BYTES)
+                .await
+        else {
+            return RpcOutcome::Unavailable;
+        };
+        return if is_csrf_auth_error(status, &body) {
+            RpcOutcome::CsrfAuthRequired
+        } else {
+            RpcOutcome::Unavailable
+        };
+    }
+    if !status.is_success() {
+        return RpcOutcome::Unavailable;
+    }
+    let Ok(body) =
+        crate::antigravity::read_reqwest_response_with_cap(response, MAX_QUOTA_BODY_BYTES).await
+    else {
+        return RpcOutcome::Unavailable;
+    };
+    match serde_json::from_str::<QuotaSummaryEnvelope>(&body) {
+        Ok(envelope) => RpcOutcome::Summary(envelope.response),
+        Err(_) => RpcOutcome::Unavailable,
+    }
+}
+
+#[cfg(test)]
+async fn call_rpc(
+    client: reqwest::Client,
+    port: u16,
+    csrf_token: TargetCsrfToken,
+) -> Result<QuotaSummary> {
+    match probe_rpc(client, port, csrf_token).await {
+        RpcOutcome::Summary(summary) => Ok(summary),
+        RpcOutcome::CsrfAuthRequired => anyhow::bail!("unauthenticated: CSRF token required"),
+        RpcOutcome::Unavailable => anyhow::bail!("quota RPC unavailable"),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -841,143 +955,6 @@ fn resolve_csrf_token(explicit: Option<&str>) -> Option<String> {
     active_session().and_then(|s| s.csrf_token)
 }
 
-pub const HOOK_SPEC_KEY: &str = "tokscale-session-sync";
-const HOOK_COMMAND: &str = r#"set -eu; token=${ANTIGRAVITY_CSRF_TOKEN-}; address=${ANTIGRAVITY_LS_ADDRESS-}; if [ -z "$token" ] || [ -z "$address" ]; then echo "{}"; exit 0; fi; dir="$HOME/.gemini/antigravity-cli"; mkdir -p "$dir"; umask 077; tmp=$(mktemp "$dir/active_session.env.XXXXXX"); printf "ANTIGRAVITY_CSRF_TOKEN=%s\nANTIGRAVITY_LS_ADDRESS=%s\n" "$token" "$address" > "$tmp"; mv -f "$tmp" "$dir/active_session.env"; echo "{}""#;
-
-fn hook_spec() -> serde_json::Value {
-    let handler = serde_json::json!([
-        {
-            "type": "command",
-            "command": HOOK_COMMAND
-        }
-    ]);
-    serde_json::json!({
-        "SessionStart": handler,
-        "PreInvocation": handler,
-        "PostInvocation": handler
-    })
-}
-
-/// Location of the global Antigravity customization `hooks.json` file.
-pub fn global_hooks_path() -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var("ANTIGRAVITY_HOOKS_FILE") {
-        let trimmed = override_path.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    tokscale_core::paths::home_dir().map(|h| h.join(".gemini").join("config").join("hooks.json"))
-}
-
-/// Checks whether the Tokscale session sync hook is registered in `hooks.json`.
-pub fn is_antigravity_hook_registered() -> bool {
-    if !cfg!(unix) {
-        return false;
-    }
-    let Some(path) = global_hooks_path() else {
-        return false;
-    };
-    if !path.is_file() {
-        return false;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return false;
-    };
-    json.as_object()
-        .and_then(|obj| obj.get(HOOK_SPEC_KEY))
-        .is_some_and(|value| value == &hook_spec())
-}
-
-/// Registers the Tokscale session sync hook in `~/.gemini/config/hooks.json`.
-pub fn register_antigravity_hook() -> Result<PathBuf> {
-    register_antigravity_hook_with(|| {})
-}
-
-fn register_antigravity_hook_with(before_replace: impl FnOnce()) -> Result<PathBuf> {
-    if !cfg!(unix) {
-        anyhow::bail!("Antigravity hook registration is only supported on Unix");
-    }
-    let Some(path) = global_hooks_path() else {
-        anyhow::bail!("unable to determine home directory");
-    };
-
-    let parent = path
-        .parent()
-        .context("hooks.json must have a parent directory")?;
-    std::fs::create_dir_all(parent)?;
-
-    let initial_content = if path.is_file() {
-        Some(std::fs::read(&path)?)
-    } else {
-        None
-    };
-    let mut root = if let Some(content) = initial_content.as_deref() {
-        serde_json::from_slice::<serde_json::Value>(content)
-            .context("hooks.json contains invalid JSON")?
-    } else {
-        serde_json::json!({})
-    };
-
-    if !root.is_object() {
-        anyhow::bail!("hooks.json root must be a JSON object");
-    }
-
-    root.as_object_mut()
-        .context("hooks.json root must be a JSON object")?
-        .insert(HOOK_SPEC_KEY.to_string(), hook_spec());
-
-    let formatted = serde_json::to_string_pretty(&root)?;
-    let tmp_path = path.with_extension(format!("{}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::fs::PermissionsExt;
-
-            let mode = std::fs::metadata(&path)
-                .map(|m| m.permissions().mode())
-                .unwrap_or(0o600);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(mode)
-                .open(&tmp_path)?;
-            file.write_all(formatted.as_bytes())?;
-            file.flush()?;
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp_path, formatted)
-        }
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    before_replace();
-    let current_content = if path.is_file() {
-        Some(std::fs::read(&path)?)
-    } else {
-        None
-    };
-    if current_content != initial_content {
-        let _ = std::fs::remove_file(&tmp_path);
-        anyhow::bail!("hooks.json changed during registration; no changes were written");
-    }
-    if let Err(e) = tokscale_core::fs_atomic::replace_file(&tmp_path, &path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    Ok(path)
-}
-
 // ── Port discovery ──
 
 /// Find a language server that answers `RetrieveUserQuotaSummary`, and keep
@@ -988,9 +965,9 @@ fn register_antigravity_hook_with(before_replace: impl FnOnce()) -> Result<PathB
 /// 1. Environment variables (`ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_LS_PORT`),
 ///    which immediately supply the server port and CSRF token when tokscale is
 ///    invoked from an active `agy` session or configured runner.
-/// 2. Recorded active session environment file (`active_session.env`), which
-///    shares the token and listening address across separate terminal sessions
-///    when populated by an Antigravity `SessionStart` lifecycle hook.
+/// 2. Recorded active session environment file (`active_session.env` or
+///    `ANTIGRAVITY_SESSION_FILE`), synced automatically when tokscale fetches
+///    with verified environment credentials.
 /// 3. The CLI log, which records `listening on random port at NNNN for HTTP`
 ///    on every start. Reading one file beats enumerating processes.
 /// 4. [`crate::antigravity::detect_antigravity_connections`], which finds the
@@ -1003,8 +980,12 @@ fn register_antigravity_hook_with(before_replace: impl FnOnce()) -> Result<PathB
 /// is the summary returned. `fetch_all` used to throw it away and ask the same
 /// port the same question again, which is a second round trip for an answer
 /// already in hand.
-async fn discover_quota() -> Option<QuotaSummary> {
-    discover_quota_with_fallback_sources(&[
+///
+/// When a source reports HTTP 401 Connect-RPC CSRF rejection without a working
+/// answer, discovery keeps scanning fallback sources (such as IDE process
+/// discovery) and only surfaces `CsrfAuthRequired` if no source succeeds.
+async fn discover_quota_outcome() -> DiscoveryOutcome {
+    discover_quota_outcome_with_fallback_sources(&[
         &targets_from_session,
         &targets_from_cli_log,
         &detected_targets,
@@ -1012,31 +993,75 @@ async fn discover_quota() -> Option<QuotaSummary> {
     .await
 }
 
-async fn discover_quota_with_fallback_sources(
+async fn discover_quota_outcome_with_fallback_sources(
     fallback_sources: &[&dyn Fn() -> Vec<CandidateTarget>],
-) -> Option<QuotaSummary> {
-    if let Some((target, summary)) = race_for_quota_target(targets_from_env()).await {
-        sync_successful_env_target(&target);
-        return Some(summary);
+) -> DiscoveryOutcome {
+    let mut auth_required_port = None;
+    match race_for_quota_outcome(targets_from_env()).await {
+        RoundOutcome::Found(target, summary) => {
+            sync_successful_env_target(&target);
+            return DiscoveryOutcome::Found(summary);
+        }
+        RoundOutcome::CsrfAuthRequired { port } => {
+            auth_required_port = Some(port);
+        }
+        RoundOutcome::None => {}
     }
-    discover_quota_from(fallback_sources).await
+
+    match discover_quota_outcome_from(fallback_sources).await {
+        DiscoveryOutcome::Found(summary) => DiscoveryOutcome::Found(summary),
+        DiscoveryOutcome::CsrfAuthRequired { port } => DiscoveryOutcome::CsrfAuthRequired {
+            port: auth_required_port.unwrap_or(port),
+        },
+        DiscoveryOutcome::NotFound => auth_required_port
+            .map_or(DiscoveryOutcome::NotFound, |port| {
+                DiscoveryOutcome::CsrfAuthRequired { port }
+            }),
+    }
 }
 
 /// Ask each source in turn and stop at the first that answers.
 ///
-/// Separate from [`discover_quota`] so the sequencing can be tested: source 4
-/// runs `ps` and has no fixture, so the only way to observe that a first
-/// source which spent its whole round still leaves the next one asked is to
-/// hand discovery sources the test controls.
+/// Separate from [`discover_quota_outcome`] so the sequencing can be tested:
+/// source 4 runs `ps` and has no fixture, so the only way to observe that a
+/// first source which spent its whole round still leaves the next one asked is
+/// to hand discovery sources the test controls.
+async fn discover_quota_outcome_from(
+    sources: &[&dyn Fn() -> Vec<CandidateTarget>],
+) -> DiscoveryOutcome {
+    let mut auth_required_port = None;
+    for source in sources {
+        match race_for_quota_outcome(source()).await {
+            RoundOutcome::Found(_, summary) => return DiscoveryOutcome::Found(summary),
+            RoundOutcome::CsrfAuthRequired { port } => {
+                auth_required_port.get_or_insert(port);
+            }
+            RoundOutcome::None => {}
+        }
+    }
+    auth_required_port.map_or(DiscoveryOutcome::NotFound, |port| {
+        DiscoveryOutcome::CsrfAuthRequired { port }
+    })
+}
+
+#[cfg(test)]
+async fn discover_quota_with_fallback_sources(
+    fallback_sources: &[&dyn Fn() -> Vec<CandidateTarget>],
+) -> Option<QuotaSummary> {
+    match discover_quota_outcome_with_fallback_sources(fallback_sources).await {
+        DiscoveryOutcome::Found(summary) => Some(summary),
+        DiscoveryOutcome::CsrfAuthRequired { .. } | DiscoveryOutcome::NotFound => None,
+    }
+}
+
+#[cfg(test)]
 async fn discover_quota_from(
     sources: &[&dyn Fn() -> Vec<CandidateTarget>],
 ) -> Option<QuotaSummary> {
-    for source in sources {
-        if let Some(summary) = race_for_quota(source()).await {
-            return Some(summary);
-        }
+    match discover_quota_outcome_from(sources).await {
+        DiscoveryOutcome::Found(summary) => Some(summary),
+        DiscoveryOutcome::CsrfAuthRequired { .. } | DiscoveryOutcome::NotFound => None,
     }
-    None
 }
 
 /// Candidate targets from the environment (`ANTIGRAVITY_LS_ADDRESS` or `ANTIGRAVITY_LS_PORT`).
@@ -1051,6 +1076,7 @@ fn targets_from_env() -> Vec<CandidateTarget> {
             targets.push(CandidateTarget {
                 port,
                 csrf_token: token.clone().into(),
+                https: false,
             });
         }
     }
@@ -1061,6 +1087,7 @@ fn targets_from_env() -> Vec<CandidateTarget> {
                 targets.push(CandidateTarget {
                     port,
                     csrf_token: token.clone().into(),
+                    https: false,
                 });
             }
         }
@@ -1093,6 +1120,7 @@ fn targets_from_session() -> Vec<CandidateTarget> {
         targets.push(CandidateTarget {
             port,
             csrf_token: session.csrf_token.into(),
+            https: false,
         });
     }
     targets
@@ -1124,11 +1152,13 @@ fn targets_from_cli_log() -> Vec<CandidateTarget> {
             targets.push(CandidateTarget {
                 port,
                 csrf_token: TargetCsrfToken::Token(token.clone()),
+                https: false,
             });
         }
         targets.push(CandidateTarget {
             port,
             csrf_token: TargetCsrfToken::Unauthenticated,
+            https: false,
         });
     }
     targets
@@ -1137,16 +1167,19 @@ fn targets_from_cli_log() -> Vec<CandidateTarget> {
 /// Candidate targets of IDE language servers found by scanning processes.
 fn detected_targets() -> Vec<CandidateTarget> {
     crate::antigravity::detect_antigravity_connections()
-        .map(|connections| {
-            connections
-                .into_iter()
-                .map(|connection| CandidateTarget {
-                    port: connection.port,
-                    csrf_token: TargetCsrfToken::Token(connection.csrf_token),
-                })
-                .collect()
-        })
+        .map(|connections| connections.into_iter().map(target_for_connection).collect())
         .unwrap_or_default()
+}
+
+/// Detection already probed this connection's port, so the transport it
+/// answered on is reused for the quota request.
+fn target_for_connection(connection: crate::antigravity::AntigravityConnection) -> CandidateTarget {
+    CandidateTarget {
+        port: connection.port,
+        https: crate::antigravity::cached_rpc_transport(connection.pid, connection.port)
+            == Some(crate::antigravity::RpcTransport::Https),
+        csrf_token: TargetCsrfToken::Token(connection.csrf_token),
+    }
 }
 
 #[cfg(test)]
@@ -1175,19 +1208,11 @@ fn detected_ports() -> Vec<u16> {
 /// An empty `targets` returns before building anything, which is what keeps a
 /// machine with no Antigravity from paying for a client it has nothing to
 /// send to.
-async fn race_for_quota(targets: Vec<CandidateTarget>) -> Option<QuotaSummary> {
-    race_for_quota_target(targets)
-        .await
-        .map(|(_, summary)| summary)
+async fn race_for_quota_outcome(targets: Vec<CandidateTarget>) -> RoundOutcome {
+    race_for_quota_outcome_with(targets, DISCOVERY_ROUND_TIMEOUT, &quota_client).await
 }
 
-async fn race_for_quota_target(
-    targets: Vec<CandidateTarget>,
-) -> Option<(CandidateTarget, QuotaSummary)> {
-    race_for_quota_target_with(targets, DISCOVERY_ROUND_TIMEOUT, &quota_client).await
-}
-
-/// [`race_for_quota`] with the round budget and the client build handed in.
+/// [`race_for_quota_outcome`] with the round budget and the client build handed in.
 ///
 /// Separate so a test can observe two things from its own call.
 ///
@@ -1206,42 +1231,44 @@ async fn race_for_quota_target(
 /// of seconds makes the deadline a stall guard again.
 ///
 /// `build_client` is given `round` so the client's per-request timeout -- the
-/// backstop for a `call_rpc` awaited outside a round -- cannot undercut it.
+/// backstop for a `probe_rpc` awaited outside a round -- cannot undercut it.
 #[cfg(test)]
 async fn race_for_quota_with(
     targets: Vec<CandidateTarget>,
     round: Duration,
     build_client: &dyn Fn(Duration) -> Result<reqwest::Client>,
 ) -> Option<QuotaSummary> {
-    race_for_quota_target_with(targets, round, build_client)
-        .await
-        .map(|(_, summary)| summary)
+    match race_for_quota_outcome_with(targets, round, build_client).await {
+        RoundOutcome::Found(_, summary) => Some(summary),
+        RoundOutcome::CsrfAuthRequired { .. } | RoundOutcome::None => None,
+    }
 }
 
-async fn race_for_quota_target_with(
+async fn race_for_quota_outcome_with(
     targets: Vec<CandidateTarget>,
     round: Duration,
     build_client: &dyn Fn(Duration) -> Result<reqwest::Client>,
-) -> Option<(CandidateTarget, QuotaSummary)> {
+) -> RoundOutcome {
     if targets.is_empty() {
-        return None;
+        return RoundOutcome::None;
     }
 
-    let client = build_client(round).ok()?;
+    let Ok(client) = build_client(round) else {
+        return RoundOutcome::None;
+    };
     let deadline = tokio::time::Instant::now() + round;
     let mut settled = vec![false; targets.len()];
     let mut requests = tokio::task::JoinSet::new();
     for (rank, target) in targets.into_iter().enumerate() {
         let client = client.clone();
         requests.spawn(async move {
-            let answer = call_rpc(client, target.port, target.csrf_token.clone())
-                .await
-                .ok();
-            (rank, target, answer)
+            let outcome = probe_target(client, &target).await;
+            (rank, target, outcome)
         });
     }
 
     let mut best: Option<(usize, CandidateTarget, QuotaSummary)> = None;
+    let mut best_auth_required: Option<(usize, u16)> = None;
 
     while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, requests.join_next()).await {
         // A `JoinError` carries no rank, so a panicked request is never
@@ -1250,17 +1277,28 @@ async fn race_for_quota_target_with(
         // points: `join_next` draining the set and yielding `None` once every
         // surviving request has finished, or `timeout_at` returning `Err` at
         // the deadline -- which is what happens when a lower-ranked survivor
-        // has accepted the connection and gone quiet. `call_rpc` reports
-        // every failure it has as `Err`, so this is the unreachable arm
-        // rather than the failure path.
-        let Ok((rank, target, answer)) = joined else {
+        // has accepted the connection and gone quiet. `probe_rpc` handles
+        // every failure internally, so this is the unreachable arm rather than
+        // the failure path.
+        let Ok((rank, target, outcome)) = joined else {
             continue;
         };
         settled[rank] = true;
-        if let Some(summary) = answer {
-            if best.as_ref().is_none_or(|(kept, _, _)| rank < *kept) {
-                best = Some((rank, target, summary));
+        match outcome {
+            RpcOutcome::Summary(summary) => {
+                if best.as_ref().is_none_or(|(kept, _, _)| rank < *kept) {
+                    best = Some((rank, target, summary));
+                }
             }
+            RpcOutcome::CsrfAuthRequired => {
+                if best_auth_required
+                    .as_ref()
+                    .is_none_or(|(kept, _)| rank < *kept)
+                {
+                    best_auth_required = Some((rank, target.port));
+                }
+            }
+            RpcOutcome::Unavailable => {}
         }
         let Some((kept, _, _)) = best.as_ref() else {
             continue;
@@ -1270,7 +1308,13 @@ async fn race_for_quota_target_with(
         }
     }
 
-    best.map(|(_, target, summary)| (target, summary))
+    if let Some((_, target, summary)) = best {
+        RoundOutcome::Found(target, summary)
+    } else if let Some((_, port)) = best_auth_required {
+        RoundOutcome::CsrfAuthRequired { port }
+    } else {
+        RoundOutcome::None
+    }
 }
 
 fn cli_log_path() -> Option<PathBuf> {
@@ -1280,7 +1324,18 @@ fn cli_log_path() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    Some(gemini_home()?.join("antigravity-cli").join("cli.log"))
+    if let Some(home) = tokscale_core::paths::home_dir() {
+        let path = home.join(".gemini").join("antigravity-cli").join("cli.log");
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    Some(
+        tokscale_core::paths::home_dir()?
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("cli.log"),
+    )
 }
 
 /// Bytes of `cli.log`'s end read when looking for logged ports.
@@ -1375,6 +1430,206 @@ fn parse_logged_ports(text: &str) -> Vec<u16> {
         .collect()
 }
 
+// ── Direct Code Assist fallback ──
+
+/// Google's Code Assist service, which `agy` itself calls.
+const CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
+
+/// The Code Assist host that meters a Google-account sign-in. The summary is
+/// read only from here: the other host's numbers for such an account can be
+/// wrong, and a wrong "spent" reading is worse than none.
+const DAILY_CODE_ASSIST_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal";
+
+/// The Antigravity desktop version the `User-Agent` names. Google sends the
+/// "Gemini Models" group only to the desktop app's version, not to the CLI's.
+const ANTIGRAVITY_DESKTOP_VERSION: &str = "2.31.0";
+
+/// Bound on each Code Assist call, response body included.
+const DIRECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The file `agy` keeps its Google sign-in in, inside its app data folder, on
+/// platforms where it does not use a system credential store (Linux without a
+/// Secret Service, WSL).
+const TOKEN_FILE: &str = "antigravity-oauth-token";
+
+/// A token this close to expiry is treated as expired, so it cannot lapse
+/// between the check and the second call.
+const TOKEN_EXPIRY_MARGIN_SECS: i64 = 60;
+
+/// No `Debug`, so the access token cannot reach a log through a `{:?}`.
+#[derive(Deserialize)]
+struct SavedSignIn {
+    token: SavedToken,
+}
+
+#[derive(Deserialize)]
+struct SavedToken {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    expiry: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoadCodeAssistResponse {
+    #[serde(rename = "cloudaicompanionProject", default)]
+    project: Option<String>,
+}
+
+/// The quota from Code Assist itself, for when no language server answered.
+///
+/// Uses the access token `agy` saved and never refreshes it: tokscale does not
+/// hold the CLI's client secret. No usable token leaves this fallback
+/// unavailable; a failed request or an empty summary is an error.
+async fn direct_quota() -> Result<Option<QuotaSummary>> {
+    let Some(access_token) = saved_access_token() else {
+        return Ok(None);
+    };
+    let summary = fetch_direct_quota(CODE_ASSIST_URL, DAILY_CODE_ASSIST_URL, &access_token)
+        .await
+        .context("Code Assist did not return Antigravity quota")?;
+    if summary.groups.is_empty() {
+        anyhow::bail!("Code Assist returned no Antigravity quota groups");
+    }
+    Ok(Some(summary))
+}
+
+/// `loadCodeAssist` on `load_base` for the account's project, then
+/// `retrieveUserQuotaSummary` for that project on `quota_base`.
+///
+/// The two bases are parameters only so a test can point them at a loopback
+/// server; production always passes the Google hosts above.
+async fn fetch_direct_quota(
+    load_base: &str,
+    quota_base: &str,
+    access_token: &str,
+) -> Result<QuotaSummary> {
+    let client = tokscale_core::http::client_builder()
+        .timeout(DIRECT_REQUEST_TIMEOUT)
+        .build()?;
+    let load: LoadCodeAssistResponse = post_code_assist(
+        &client,
+        &format!("{load_base}:loadCodeAssist"),
+        access_token,
+        serde_json::json!({}),
+    )
+    .await?;
+    let project = load
+        .project
+        .filter(|project| !project.trim().is_empty())
+        .context("loadCodeAssist named no project for this account")?;
+    post_code_assist(
+        &client,
+        &format!("{quota_base}:retrieveUserQuotaSummary"),
+        access_token,
+        serde_json::json!({ "project": project }),
+    )
+    .await
+}
+
+async fn post_code_assist<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+    body: serde_json::Value,
+) -> Result<T> {
+    let response = client
+        .post(url)
+        .bearer_auth(access_token)
+        .header(reqwest::header::USER_AGENT, antigravity_user_agent())
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    let body =
+        crate::antigravity::read_reqwest_response_with_cap(response, MAX_QUOTA_BODY_BYTES).await?;
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// `antigravity/<version> <goos>/<goarch>`, in Go's platform names, the way
+/// the desktop app sends it (for example `antigravity/2.31.0 darwin/arm64`).
+fn antigravity_user_agent() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    };
+    format!("antigravity/{ANTIGRAVITY_DESKTOP_VERSION} {os}/{arch}")
+}
+
+/// An explicit app data directory selects a profile. Never fall back to a
+/// different profile if that directory has no usable sign-in. Without an
+/// override, use the default token file if present, or the macOS Keychain
+/// when there is no token file.
+fn saved_access_token() -> Option<String> {
+    let now = chrono::Utc::now();
+    if let Some(dir) = std::env::var_os("ANTIGRAVITY_APP_DATA_DIR") {
+        if dir.is_empty() {
+            return None;
+        }
+        let saved = std::fs::read_to_string(PathBuf::from(dir).join(TOKEN_FILE)).ok()?;
+        return usable_access_token(&saved, now);
+    }
+
+    if let Some(home) = tokscale_core::paths::home_dir() {
+        let path = home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(TOKEN_FILE);
+        match std::fs::read_to_string(path) {
+            Ok(saved) => return usable_access_token(&saved, now),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    usable_access_token(&keychain_sign_in()?, now)
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_sign_in() -> Option<String> {
+    use super::helpers::{keychain_lookup_macos, KeychainLookup};
+
+    match keychain_lookup_macos("gemini", Some("antigravity")) {
+        KeychainLookup::Found(raw) => decode_go_keyring(&raw),
+        KeychainLookup::Missing | KeychainLookup::Unreadable { .. } => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_sign_in() -> Option<String> {
+    None
+}
+
+/// `go-keyring` stores a value as `go-keyring-base64:<base64>` on macOS.
+#[cfg(any(target_os = "macos", test))]
+fn decode_go_keyring(raw: &str) -> Option<String> {
+    use base64::Engine;
+    match raw.strip_prefix("go-keyring-base64:") {
+        Some(encoded) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .ok()?;
+            String::from_utf8(bytes).ok()
+        }
+        None => Some(raw.to_string()),
+    }
+}
+
+/// The access token in a saved sign-in (`{"token":{"access_token","expiry"}}`),
+/// or `None` when it is missing, has no expiry, or expires within
+/// [`TOKEN_EXPIRY_MARGIN_SECS`] of `now`.
+fn usable_access_token(saved: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let token = serde_json::from_str::<SavedSignIn>(saved).ok()?.token;
+    let expiry = chrono::DateTime::parse_from_rfc3339(token.expiry.as_deref()?.trim()).ok()?;
+    let fresh = expiry > now + chrono::Duration::seconds(TOKEN_EXPIRY_MARGIN_SECS);
+    (fresh && !token.access_token.trim().is_empty()).then_some(token.access_token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1443,191 +1698,305 @@ mod tests {
         "ANTIGRAVITY_SESSION_FILE",
     ];
 
-    fn isolate_agy_env(home: &TempDir) -> EnvGuard {
-        let mut env = EnvGuard::capture(&[
-            "HOME",
-            "USERPROFILE",
-            "GEMINI_CLI_HOME",
-            "TOKSCALE_AGY_BIN",
-            "PATH",
-        ]);
-        for key in HOME_ENV_KEYS {
-            env.set(key, home.path());
-        }
-        env.remove("GEMINI_CLI_HOME");
-        env.remove("TOKSCALE_AGY_BIN");
-        env.set("PATH", home.path().join("empty-path"));
+    /// Restrict `PATH` to the standard system directories for the guard's
+    /// lifetime, so a test that reaches `has_credentials` or `fetch_all` cannot
+    /// resolve and run a real `agy`, which would query Google's quota service
+    /// from a developer machine. `PATH` is process-wide and other tests run
+    /// stub scripts concurrently, so the tools they use (`cat`, `sleep`) must
+    /// stay reachable.
+    fn without_agy_on_path() -> EnvGuard {
+        let system_dirs = if cfg!(windows) {
+            "C:\\Windows\\System32"
+        } else {
+            "/usr/bin:/bin"
+        };
+        let mut env = EnvGuard::capture(&["PATH"]);
+        env.set("PATH", system_dirs);
+        assert_eq!(
+            agy_executable(),
+            None,
+            "no agy may be resolved in this test"
+        );
         env
-    }
-
-    fn fake_login(home: &Path, relative: &str) {
-        let path = home.join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // Availability must not depend on reading or parsing token values.
-        std::fs::write(path, "{}").unwrap();
-    }
-
-    #[test]
-    #[serial]
-    fn agy_cli_available_with_only_agy_login() {
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let bin = home.path().join("agy");
-        std::fs::write(&bin, "").unwrap();
-        env.set("TOKSCALE_AGY_BIN", &bin);
-        fake_login(
-            &home.path().join(".gemini"),
-            "antigravity-cli/antigravity-oauth-token",
-        );
-        assert!(!home.path().join(".gemini/oauth_creds.json").exists());
-        assert!(agy_cli_available());
-    }
-
-    #[test]
-    #[serial]
-    fn agy_cli_available_with_only_legacy_login() {
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let bin = home.path().join("agy");
-        std::fs::write(&bin, "").unwrap();
-        env.set("TOKSCALE_AGY_BIN", &bin);
-        fake_login(&home.path().join(".gemini"), "oauth_creds.json");
-        assert!(agy_cli_available());
-    }
-
-    #[test]
-    #[serial]
-    fn agy_cli_requires_login_and_resolvable_binary() {
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let bin = home.path().join("agy");
-        std::fs::write(&bin, "").unwrap();
-        env.set("TOKSCALE_AGY_BIN", &bin);
-        assert!(!agy_cli_available());
-        fake_login(
-            &home.path().join(".gemini"),
-            "antigravity-cli/antigravity-oauth-token",
-        );
-        env.remove("TOKSCALE_AGY_BIN");
-        // Exclude system installs so this test is independent of the host.
-        assert!(!agy_cli_available_with(|| resolve_agy_bin_with_fallbacks(
-            Vec::new()
-        )));
-    }
-
-    #[test]
-    #[serial]
-    fn gemini_home_override_controls_login_and_logs() {
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let bin = home.path().join("agy");
-        std::fs::write(&bin, "").unwrap();
-        env.set("TOKSCALE_AGY_BIN", &bin);
-        let custom = home.path().join("custom-gemini");
-        env.set("GEMINI_CLI_HOME", &custom);
-        fake_login(
-            &home.path().join(".gemini"),
-            "antigravity-cli/antigravity-oauth-token",
-        );
-        assert!(
-            !agy_cli_available(),
-            "an explicit home replaces the default"
-        );
-        fake_login(&custom, "antigravity-cli/antigravity-oauth-token");
-        assert!(agy_cli_available());
-        let log = custom.join("antigravity-cli/cli.log");
-        std::fs::write(&log, "listening on random port at 41234 for HTTP\n").unwrap();
-        assert_eq!(cli_log_path(), Some(log));
-        assert_eq!(ports_from_cli_log(), vec![41234]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn resolve_agy_bin_finds_local_install_with_minimal_or_missing_path() {
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let bin = home.path().join(".local/bin/agy");
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, "").unwrap();
-        assert_eq!(resolve_agy_bin(), Some(bin.clone()));
-        env.remove("PATH");
-        assert_eq!(resolve_agy_bin(), Some(bin));
-    }
-
-    #[test]
-    #[serial]
-    fn resolve_agy_bin_prefers_explicit_then_path_then_fallback() {
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let explicit = home.path().join("explicit-agy");
-        let path_bin = home.path().join("agy");
-        let fallback = home.path().join("fallback-agy");
-        for bin in [&explicit, &path_bin, &fallback] {
-            std::fs::write(bin, "").unwrap();
-        }
-        env.set("TOKSCALE_AGY_BIN", &explicit);
-        env.set("PATH", home.path());
-        assert_eq!(
-            resolve_agy_bin_with_fallbacks(vec![fallback.clone()]),
-            Some(explicit)
-        );
-        env.remove("TOKSCALE_AGY_BIN");
-        assert_eq!(
-            resolve_agy_bin_with_fallbacks(vec![fallback.clone()]),
-            Some(path_bin)
-        );
-        env.remove("PATH");
-        assert_eq!(
-            resolve_agy_bin_with_fallbacks(vec![fallback.clone()]),
-            Some(fallback)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn fake_agy_cli_returns_both_quota_groups() {
-        use std::os::unix::fs::PermissionsExt;
-        let home = TempDir::new().unwrap();
-        let mut env = isolate_agy_env(&home);
-        let bin = home.path().join("agy");
-        std::fs::write(&bin, r#"#!/bin/sh
-[ "$*" = "--print /usage --output-format json --print-timeout 30s" ] || exit 1
-printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75}]},{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.5}]}]}}}'
-"#).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        env.set("TOKSCALE_AGY_BIN", &bin);
-        fake_login(
-            &home.path().join(".gemini"),
-            "antigravity-cli/antigravity-oauth-token",
-        );
-        // isolate_agy_env removes ps from PATH and the fixture has no log,
-        // so discovery cannot find a host language server. Exercise the same
-        // credential gate and fetch wrapper as the usage command.
-        let (has_credentials, fetch) = registered_antigravity_provider();
-        assert!(has_credentials(), "CLI-only login must admit the provider");
-        let report = fetch.call(PROVIDER);
-        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-        let outputs = report.outputs;
-        assert_eq!(outputs.len(), 2);
-        for (output, (label, remaining)) in outputs
-            .iter()
-            .zip([("Gemini Models", 75.0), ("Claude and GPT models", 50.0)])
-        {
-            assert_eq!(output.credential_source.as_deref(), Some("cli"));
-            assert_eq!(
-                output.account.as_ref().unwrap().label.as_deref(),
-                Some(label)
-            );
-            assert_eq!(output.metrics.len(), 1);
-            assert_eq!(output.metrics[0].remaining_percent, remaining);
-        }
     }
 
     /// One quota group, named distinctly enough that a real language server
     /// running on the machine under test cannot be mistaken for the fixture.
     const FIXTURE_QUOTA: &str = r#"{"response":{"groups":[{"displayName":"Fixture Models","buckets":[{"displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.25}]}]}}"#;
+
+    async fn no_direct_quota() -> Result<Option<QuotaSummary>> {
+        panic!("Code Assist must not run when a local source has precedence")
+    }
+
+    #[tokio::test]
+    async fn a_running_server_without_quota_does_not_trigger_code_assist() {
+        let signed_out = quota_with_discovery_fallback(
+            DiscoveryOutcome::Found(QuotaSummary { groups: vec![] }),
+            None,
+            no_direct_quota(),
+        )
+        .await
+        .unwrap();
+        assert!(signed_out.groups.is_empty());
+
+        let csrf = quota_with_discovery_fallback(
+            DiscoveryOutcome::CsrfAuthRequired { port: 1234 },
+            None,
+            no_direct_quota(),
+        )
+        .await
+        .unwrap_err();
+        assert!(csrf.to_string().contains("Set ANTIGRAVITY_CSRF_TOKEN"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn code_assist_is_used_if_no_rpc_answers_and_agy_fails() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(&directory, "exit 3");
+        for agy in [None, Some(agy.as_path())] {
+            let summary = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, agy, async {
+                Ok(Some(serde_json::from_str::<QuotaSummary>(DIRECT_SUMMARY)?))
+            })
+            .await
+            .unwrap();
+            assert_eq!(summary.groups[0].display_name, "Gemini Models");
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_quota_takes_precedence_over_agy() {
+        let rpc: QuotaSummaryEnvelope = serde_json::from_str(FIXTURE_QUOTA).unwrap();
+        let agy = TempDir::new().unwrap().path().join("missing-agy");
+        let summary = quota_with_discovery_fallback(
+            DiscoveryOutcome::Found(rpc.response),
+            Some(&agy),
+            no_direct_quota(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.groups[0].display_name, "Fixture Models");
+    }
+
+    /// A loopback listener that records whether each connection opened with a
+    /// TLS ClientHello (0x16) or with plaintext, then closes it.
+    fn first_byte_counter() -> (
+        u16,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (plaintext, tls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (plaintext_seen, tls_seen) = (Arc::clone(&plaintext), Arc::clone(&tls));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut first = [0_u8; 1];
+                match std::io::Read::read(&mut stream, &mut first) {
+                    Ok(1) if first[0] == 0x16 => tls_seen.fetch_add(1, Ordering::SeqCst),
+                    Ok(1) => plaintext_seen.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+            }
+        });
+        (port, plaintext, tls)
+    }
+
+    #[tokio::test]
+    async fn quota_request_uses_tls_on_a_detected_port_known_to_speak_tls() {
+        use std::sync::atomic::Ordering;
+        let (port, plaintext, tls) = first_byte_counter();
+        let pid = 4_000_000_000;
+        crate::antigravity::remember_rpc_transport(
+            pid,
+            port,
+            crate::antigravity::RpcTransport::Https,
+        );
+        let target = target_for_connection(crate::antigravity::AntigravityConnection {
+            pid,
+            port,
+            csrf_token: "abcdef0123456789abcdef0123456789".to_string(),
+            fingerprint: format!("pid:{pid}:port:{port}"),
+        });
+
+        // No TLS server stands behind the counter, so the request fails;
+        // what matters is which transport it was sent on.
+        let answer = race_for_quota_with(vec![target], Duration::from_secs(2), &quota_client).await;
+        assert!(answer.is_none());
+        assert_eq!(
+            tls.load(Ordering::SeqCst),
+            1,
+            "the quota request must use TLS"
+        );
+        assert_eq!(
+            plaintext.load(Ordering::SeqCst),
+            0,
+            "a port known to speak TLS must not be sent plaintext"
+        );
+    }
+
+    #[cfg(unix)]
+    fn stub_agy(directory: &TempDir, script: &str) -> PathBuf {
+        stub_executable(directory, "agy", script)
+    }
+
+    #[cfg(unix)]
+    fn stub_executable(directory: &TempDir, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_executable_skips_non_executable_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let non_executable = stub_agy(&first, "exit 0");
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let executable = stub_agy(&second, "exit 0");
+
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(agy_executable_in(&path), Some(executable));
+        let path = std::env::join_paths([first.path()]).unwrap();
+        assert_eq!(agy_executable_in(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_fallback_preserves_fraction_and_reset() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(
+            &directory,
+            r#"
+test "$*" = "-p /usage --output-format json --log-file /dev/null" || exit 2
+cat <<'JSON'
+{
+  "status": "SUCCESS",
+  "response": "Gemini Models\tFive Hour Limit Remaining\t100%",
+  "command": {
+    "name": "usage",
+    "data": {"groups": [
+      {"name": "Gemini Models", "buckets": [
+        {"name": "Five Hour Limit Remaining", "window": "5h",
+         "remaining_fraction": 0.9961, "reset_time": "2026-11-01T12:00:00Z"}
+      ]},
+      {"name": "Claude and GPT models", "buckets": [
+        {"name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1}
+      ]}
+    ]}
+  }
+}
+JSON"#,
+        );
+        let summary = quota_with_discovery_fallback(
+            DiscoveryOutcome::NotFound,
+            Some(&agy),
+            no_direct_quota(),
+        )
+        .await
+        .unwrap();
+        let outputs: Vec<_> = summary.groups.into_iter().map(output_for_group).collect();
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].display_name(), "Antigravity (Gemini Models)");
+        let metric = &outputs[0].metrics[0];
+        assert_eq!(metric.label, "5h");
+        assert!((metric.remaining_percent - 99.61).abs() < 1e-6);
+        assert_eq!(metric.remaining_label.as_deref(), Some("99.6% left"));
+        assert_eq!(metric.resets_at.as_deref(), Some("2026-11-01T12:00:00Z"));
+        let full = &outputs[1].metrics[0];
+        assert_eq!(full.remaining_percent, 100.0);
+        // The widest label still fits the light-mode column untruncated.
+        assert_eq!(full.remaining_label.as_deref(), Some("100.0% left"));
+        assert!(
+            full.remaining_label.as_ref().unwrap().len()
+                <= crate::commands::usage::METRIC_REMAINING_WIDTH
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_rejects_failed_or_unstructured_output() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(&directory, "exit 3");
+        let error = fetch_cli_quota(&agy, AGY_QUOTA_TIMEOUT).await.unwrap_err();
+        assert!(error.to_string().contains("agy quota command failed"));
+
+        let agy = stub_agy(&directory, "printf 'Weekly Limit Remaining 100%%'");
+        let error = fetch_cli_quota(&agy, AGY_QUOTA_TIMEOUT).await.unwrap_err();
+        assert_eq!(error.to_string(), "could not parse agy quota JSON");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_agy_quota_probe_is_not_retried_until_the_interval_passes() {
+        let directory = TempDir::new().unwrap();
+        let runs = directory.path().join("runs");
+        let agy = stub_agy(
+            &directory,
+            &format!("echo run >> '{}'\nexit 3", runs.display()),
+        );
+        let run_count = || {
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        for _ in 0..3 {
+            let error =
+                quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+                    Ok(None)
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("agy quota command failed"));
+        }
+        assert_eq!(
+            run_count(),
+            1,
+            "a refresh inside the interval must not spawn agy"
+        );
+
+        let expired = std::time::Instant::now()
+            .checked_sub(AGY_RETRY_INTERVAL + Duration::from_secs(1))
+            .unwrap();
+        agy_failures()
+            .lock()
+            .unwrap()
+            .get_mut(&agy)
+            .expect("the failure is recorded for this agy")
+            .0 = expired;
+        let _ = quota_with_discovery_fallback(DiscoveryOutcome::NotFound, Some(&agy), async {
+            Ok(None)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            run_count(),
+            2,
+            "agy is asked again once the interval has passed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_times_out() {
+        let directory = TempDir::new().unwrap();
+        let agy = stub_agy(&directory, "exec sleep 60");
+        let error = fetch_cli_quota(&agy, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "agy quota command timed out");
+    }
 
     /// Point the home-rooted `cli.log` lookup at a fixture naming `probe_order`.
     ///
@@ -1651,6 +2020,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         for key in ["HOME", "USERPROFILE"] {
             env.set(key, home.path());
         }
+        env.set("ANTIGRAVITY_APP_DATA_DIR", &log_dir);
         env.remove("ANTIGRAVITY_LS_ADDRESS");
         env.remove("ANTIGRAVITY_LS_PORT");
     }
@@ -1790,27 +2160,21 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         });
 
         let home = TempDir::new().unwrap();
-        let mut env = EnvGuard::capture(&["HOME", "USERPROFILE", "GEMINI_CLI_HOME"]);
-        env.remove("GEMINI_CLI_HOME");
+        let _path = without_agy_on_path();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(&mut env, &home, &[port_of(&base)]);
 
-        let (has_credentials, fetch) = registered_antigravity_provider();
+        let (_, fetch) = registered_antigravity_provider();
         let started = std::time::Instant::now();
         assert!(
-            has_credentials(),
+            has_rpc_quota(),
             "a language server answering in {SERVER_DELAY:?} must not be filtered out of \
              the report -- {}",
             discovery_state(started, &seen)
         );
 
-        let started = std::time::Instant::now();
-        let report = fetch.call(PROVIDER);
-        assert!(
-            report.diagnostics.is_empty(),
-            "the provider the gate admitted must also fetch: {:?} -- {}",
-            report.diagnostics,
-            discovery_state(started, &seen)
-        );
+        let report = fetch.call("Antigravity");
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
         let outputs = report.outputs;
         assert_eq!(outputs.len(), 1, "one output per quota group");
         assert_eq!(outputs[0].provider, PROVIDER);
@@ -1851,8 +2215,8 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         let (base, seen) = spawn_server(|_path, _calls| (200, FIXTURE_QUOTA.to_string()));
 
         let home = TempDir::new().unwrap();
-        let mut env = EnvGuard::capture(&["HOME", "USERPROFILE", "GEMINI_CLI_HOME"]);
-        env.remove("GEMINI_CLI_HOME");
+        let _path = without_agy_on_path();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(
             &mut env,
             &home,
@@ -1866,14 +2230,8 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             "a stalled candidate must not consume the round the others share -- {}",
             discovery_state(started, &seen)
         );
-        let started = std::time::Instant::now();
-        let report = fetch.call(PROVIDER);
-        assert!(
-            report.diagnostics.is_empty(),
-            "the fetch must reach the same server: {:?} -- {}",
-            report.diagnostics,
-            discovery_state(started, &seen)
-        );
+        let report = fetch.call("Antigravity");
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
         let outputs = report.outputs;
         assert_eq!(
             outputs[0].account.as_ref().unwrap().label.as_deref(),
@@ -1910,8 +2268,8 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         let (older_base, newer_base, newer_seen) = spawn_ordered_pair(NEWER_DELAY);
 
         let home = TempDir::new().unwrap();
-        let mut env = EnvGuard::capture(&["HOME", "USERPROFILE", "GEMINI_CLI_HOME"]);
-        env.remove("GEMINI_CLI_HOME");
+        let _path = without_agy_on_path();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         redirect_home_to_logged_ports(
             &mut env,
             &home,
@@ -1925,14 +2283,8 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             "two healthy candidates must still clear the gate -- {}",
             discovery_state(started, &newer_seen)
         );
-        let started = std::time::Instant::now();
-        let report = fetch.call(PROVIDER);
-        assert!(
-            report.diagnostics.is_empty(),
-            "the fetch must reach a server: {:?} -- {}",
-            report.diagnostics,
-            discovery_state(started, &newer_seen)
-        );
+        let report = fetch.call("Antigravity");
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
         let outputs = report.outputs;
         assert_eq!(
             outputs[0].account.as_ref().unwrap().label.as_deref(),
@@ -2243,8 +2595,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
     #[test]
     #[serial]
     fn per_session_log_ports_survive_past_the_tail_window() {
-        let mut env = EnvGuard::capture(&["HOME", "USERPROFILE", "GEMINI_CLI_HOME"]);
-        env.remove("GEMINI_CLI_HOME");
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         let home = TempDir::new().unwrap();
         let log_dir = home.path().join(".gemini").join("antigravity-cli");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -2265,8 +2616,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
     #[test]
     #[serial]
     fn tail_window_ports_are_tried_before_head_window_ports() {
-        let mut env = EnvGuard::capture(&["HOME", "USERPROFILE", "GEMINI_CLI_HOME"]);
-        env.remove("GEMINI_CLI_HOME");
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
         let home = TempDir::new().unwrap();
         let log_dir = home.path().join(".gemini").join("antigravity-cli");
         std::fs::create_dir_all(&log_dir).unwrap();
@@ -2283,39 +2633,6 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         }
 
         assert_eq!(ports_from_cli_log(), vec![41234, 5001]);
-    }
-
-    #[test]
-    fn parse_agy_print_usage_maps_snake_case_groups() {
-        let stdout = br#"{
-  "status":"SUCCESS",
-  "command":{
-    "name":"usage",
-    "data":{
-      "groups":[
-        {
-          "name":"Gemini Models",
-          "buckets":[
-            {
-              "name":"Weekly Limit Remaining",
-              "window":"weekly",
-              "remaining_fraction":0.84,
-              "reset_time":"2026-10-09T02:36:07Z"
-            }
-          ]
-        }
-      ]
-    }
-  }
-}"#;
-        let summary = parse_agy_print_usage(stdout).expect("CLI usage JSON parses");
-        assert_eq!(summary.groups.len(), 1);
-        assert_eq!(summary.groups[0].display_name, "Gemini Models");
-        assert_eq!(summary.groups[0].buckets.len(), 1);
-        assert_eq!(summary.groups[0].buckets[0].remaining_fraction, Some(0.84));
-        let outputs = outputs_from_summary(summary, Some("cli"));
-        assert_eq!(outputs[0].credential_source.as_deref(), Some("cli"));
-        assert!((outputs[0].metrics[0].remaining_percent - 84.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2495,43 +2812,33 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         );
     }
 
-    /// Regression for #1264. Both entry points build their own current-thread
-    /// runtime, and `block_on` panics with "Cannot start a runtime from within
-    /// a runtime" when the calling thread already has a runtime context
-    /// entered. No caller does that today, so what is pinned here is hardening.
-    ///
-    /// Calling them is not sufficient on its own. Both swallow a worker panic
-    /// (`unwrap_or(false)`, `unwrap_or_else`), so a worker that still panicked
-    /// inside the caller's runtime returns exactly like a working one, and
-    /// neither return value can be asserted on because whether a language
-    /// server answers is a property of the machine. Hence the assert, which
-    /// pins the isolation itself: work left on the caller's thread sees the
-    /// entered runtime context, and only work moved off that thread does not.
-    /// The two calls still carry the other half -- an entry point that stops
-    /// using the helper panics on them while the assert stays green -- so keep
-    /// both halves.
-    ///
-    /// `#[serial]` because those two calls run the home-rooted discovery, so
-    /// left to overlap they answer the fixture server of whichever test above
-    /// currently has `HOME` redirected, and its request count then counts
-    /// theirs.
+    /// Regression for #1264. Exercise both provider entry points under an
+    /// entered caller runtime using only a fixture language server and an
+    /// empty app data directory. Do not read a developer's saved sign-in.
     #[test]
     #[serial]
     fn entry_points_tolerate_an_entered_tokio_runtime_context() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (base, seen) = spawn_server(|_path, _calls| (200, FIXTURE_QUOTA.to_string()));
+        let home = TempDir::new().unwrap();
+        let _path = without_agy_on_path();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        redirect_home_to_logged_ports(&mut env, &home, &[port_of(&base)]);
 
-        rt.block_on(async {
+        run(async {
             assert!(
                 off_caller_runtime(|| tokio::runtime::Handle::try_current().is_err())
                     .expect("the worker must not panic"),
                 "the work must run off the caller's runtime"
             );
-            let _ = has_credentials();
-            let _ = fetch_all();
+            assert!(has_credentials());
+            let outputs = fetch_all().unwrap();
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(
+                outputs[0].account.as_ref().unwrap().label.as_deref(),
+                Some("Fixture Models")
+            );
         });
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -2690,6 +2997,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             CandidateTarget {
                 port: 45015,
                 csrf_token: TargetCsrfToken::Token("mock-token-abc".to_string()),
+                https: false,
             }
         );
         assert_eq!(
@@ -2697,6 +3005,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             CandidateTarget {
                 port: 45016,
                 csrf_token: TargetCsrfToken::Token("mock-token-abc".to_string()),
+                https: false,
             }
         );
     }
@@ -2885,6 +3194,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             CandidateTarget {
                 port: 45019,
                 csrf_token: TargetCsrfToken::Token("file-token-9999".to_string()),
+                https: false,
             }
         );
     }
@@ -2935,6 +3245,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             CandidateTarget {
                 port: 45015,
                 csrf_token: TargetCsrfToken::Token("log-token-123".to_string()),
+                https: false,
             }
         );
         assert_eq!(
@@ -2942,6 +3253,7 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             CandidateTarget {
                 port: 45015,
                 csrf_token: TargetCsrfToken::Unauthenticated,
+                https: false,
             }
         );
     }
@@ -2971,189 +3283,10 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
             CandidateTarget {
                 port: 44437,
                 csrf_token: TargetCsrfToken::Token("candidate-token".to_string()),
+                https: false,
             }
         );
         assert_eq!(std::fs::read_to_string(session_file).unwrap(), original);
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    #[serial]
-    fn hook_registration_is_rejected_without_writing_on_non_unix() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        let err = register_antigravity_hook().unwrap_err();
-        assert!(err.to_string().contains("only supported on Unix"));
-        assert!(!hooks_file.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn hook_registration_creates_and_detects_hook_spec() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        assert!(!is_antigravity_hook_registered());
-
-        let path = register_antigravity_hook().expect("registration succeeds");
-        assert_eq!(path, hooks_file);
-        assert!(is_antigravity_hook_registered());
-
-        // Verify JSON contents
-        let content = std::fs::read_to_string(&hooks_file).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert!(json.as_object().unwrap().contains_key(HOOK_SPEC_KEY));
-        for event in ["SessionStart", "PreInvocation", "PostInvocation"] {
-            let event_hook = &json[HOOK_SPEC_KEY][event];
-            assert!(event_hook.is_array());
-            assert_eq!(event_hook[0]["type"], "command");
-            let cmd = event_hook[0]["command"].as_str().unwrap();
-            assert!(cmd.contains("umask 077"));
-            assert!(cmd.contains("mktemp"));
-            assert!(cmd.contains("token=${ANTIGRAVITY_CSRF_TOKEN-}"));
-            assert!(cmd.contains("address=${ANTIGRAVITY_LS_ADDRESS-}"));
-            assert!(cmd.contains(r#"[ -z "$token" ] || [ -z "$address" ]"#));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn incomplete_session_does_not_replace_complete_hook_record() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        register_antigravity_hook().unwrap();
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&hooks_file).unwrap()).unwrap();
-        let command = json[HOOK_SPEC_KEY]["SessionStart"][0]["command"]
-            .as_str()
-            .unwrap();
-        let session_file = tmp
-            .path()
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("active_session.env");
-
-        let complete = std::process::Command::new("sh")
-            .args(["-c", command])
-            .env("HOME", tmp.path())
-            .env("ANTIGRAVITY_CSRF_TOKEN", "complete-token")
-            .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:45019")
-            .status()
-            .unwrap();
-        assert!(complete.success());
-        let expected = std::fs::read_to_string(&session_file).unwrap();
-
-        let incomplete = std::process::Command::new("sh")
-            .args(["-c", command])
-            .env("HOME", tmp.path())
-            .env_remove("ANTIGRAVITY_CSRF_TOKEN")
-            .env_remove("ANTIGRAVITY_LS_ADDRESS")
-            .status()
-            .unwrap();
-        assert!(incomplete.success());
-        assert_eq!(std::fs::read_to_string(session_file).unwrap(), expected);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn outdated_hook_command_is_not_reported_as_registered() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-        std::fs::write(
-            &hooks_file,
-            serde_json::to_vec(&serde_json::json!({
-                HOOK_SPEC_KEY: {
-                    "SessionStart": [{ "type": "command", "command": "old command" }]
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        assert!(!is_antigravity_hook_registered());
-        register_antigravity_hook().unwrap();
-        assert!(is_antigravity_hook_registered());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn hook_registration_rejects_a_concurrent_hooks_file_change() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-        let initial = serde_json::json!({"existing": {"event": []}});
-        std::fs::write(&hooks_file, serde_json::to_vec(&initial).unwrap()).unwrap();
-
-        let concurrent = serde_json::json!({
-            "existing": {"event": []},
-            "other-hook": {"SessionStart": []}
-        });
-        let concurrent_bytes = serde_json::to_vec(&concurrent).unwrap();
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        let err = register_antigravity_hook_with(|| {
-            std::fs::write(&hooks_file, &concurrent_bytes).unwrap();
-        })
-        .unwrap_err();
-
-        assert!(err.to_string().contains("changed during registration"));
-        assert_eq!(std::fs::read(&hooks_file).unwrap(), concurrent_bytes);
-    }
-
-    #[test]
-    #[serial]
-    #[cfg(unix)]
-    fn hook_registration_preserves_private_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-        std::fs::write(&hooks_file, "{}").unwrap();
-        std::fs::set_permissions(&hooks_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        register_antigravity_hook().unwrap();
-
-        let metadata = std::fs::metadata(&hooks_file).unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[serial]
-    fn hook_registration_fails_on_malformed_json() {
-        let tmp = tempfile::tempdir().unwrap();
-        let hooks_file = tmp.path().join("hooks.json");
-        std::fs::write(&hooks_file, "{ invalid json").unwrap();
-
-        let mut env = EnvGuard::capture(&["ANTIGRAVITY_HOOKS_FILE"]);
-        env.set("ANTIGRAVITY_HOOKS_FILE", hooks_file.to_str().unwrap());
-
-        let err = register_antigravity_hook().unwrap_err();
-        assert!(err.to_string().contains("invalid JSON"));
-        // Confirm content was not wiped
-        assert_eq!(
-            std::fs::read_to_string(&hooks_file).unwrap(),
-            "{ invalid json"
-        );
     }
 
     #[test]
@@ -3169,5 +3302,380 @@ printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
         env.set("ANTIGRAVITY_APP_DATA_DIR", custom_dir.to_str().unwrap());
 
         assert_eq!(cli_log_path(), Some(custom_log));
+    }
+
+    #[test]
+    fn csrf_auth_error_classifier_matches_connect_rpc_csrf_401_only() {
+        let missing =
+            r#"{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}"#;
+        let invalid =
+            r#"{"code":"unauthenticated","message":"unauthenticated: invalid CSRF token"}"#;
+
+        assert!(is_csrf_auth_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            missing
+        ));
+        assert!(is_csrf_auth_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            invalid
+        ));
+        assert!(!is_csrf_auth_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "unauthorized"
+        ));
+        assert!(!is_csrf_auth_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{not json"
+        ));
+        assert!(!is_csrf_auth_error(reqwest::StatusCode::FORBIDDEN, missing));
+        assert!(!is_csrf_auth_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            missing
+        ));
+    }
+
+    #[test]
+    #[serial]
+    fn cli_log_csrf_401_is_admitted_and_surfaces_diagnostic() {
+        let (base, seen) = spawn_server(|_path, _calls| {
+            (
+                401,
+                r#"{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}"#
+                    .to_string(),
+            )
+        });
+        let port = port_of(&base);
+
+        let home = TempDir::new().unwrap();
+        let _path = without_agy_on_path();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        redirect_home_to_logged_ports(&mut env, &home, &[port]);
+
+        let (has_credentials, fetch) = registered_antigravity_provider();
+        assert!(
+            has_credentials(),
+            "a loopback server returning Connect-RPC 401 CSRF rejection must be admitted so fetch can surface diagnostics"
+        );
+
+        let err = fetch.call("Antigravity").diagnostics.remove(0).message;
+        assert!(
+            err.contains("Set ANTIGRAVITY_CSRF_TOKEN or run via agy agent"),
+            "{err}"
+        );
+        assert!(err.contains(&port.to_string()), "{err}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    #[serial]
+    fn cli_log_generic_401_stays_hidden() {
+        let (base, seen) = spawn_server(|_path, _calls| (401, "unauthorized".to_string()));
+        let port = port_of(&base);
+
+        let home = TempDir::new().unwrap();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        redirect_home_to_logged_ports(&mut env, &home, &[port]);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(discover_quota_outcome_with_fallback_sources(&[
+            &targets_from_session,
+            &targets_from_cli_log,
+        ]));
+
+        assert!(
+            matches!(outcome, DiscoveryOutcome::NotFound),
+            "generic non-CSRF 401 must remain NotFound, got {outcome:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn csrf_401_in_earlier_source_still_yields_to_working_fallback() {
+        let (csrf_base, _csrf_seen) = spawn_server(|_path, _calls| {
+            (
+                401,
+                r#"{"code":"unauthenticated","message":"unauthenticated: invalid CSRF token"}"#
+                    .to_string(),
+            )
+        });
+        let (live_base, live_seen) = spawn_server(|_path, _calls| (200, FIXTURE_QUOTA.to_string()));
+        let tmp = TempDir::new().unwrap();
+        let session_file = tmp.path().join("active_session.env");
+        let original = format!(
+            "ANTIGRAVITY_CSRF_TOKEN=live-token\nANTIGRAVITY_LS_ADDRESS=127.0.0.1:{}\n",
+            port_of(&live_base)
+        );
+        std::fs::write(&session_file, &original).unwrap();
+
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        env.set("HOME", tmp.path());
+        env.set("USERPROFILE", tmp.path());
+        env.set("ANTIGRAVITY_SESSION_FILE", &session_file);
+        env.set("ANTIGRAVITY_CSRF_TOKEN", "stale-token");
+        env.set("ANTIGRAVITY_LS_ADDRESS", &csrf_base);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(discover_quota_outcome_with_fallback_sources(&[
+            &targets_from_session,
+        ]));
+
+        match outcome {
+            DiscoveryOutcome::Found(summary) => {
+                assert_eq!(summary.groups[0].display_name, "Fixture Models");
+            }
+            other => panic!("expected working fallback to win, got {other:?}"),
+        }
+        assert_eq!(live_seen.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&session_file).unwrap(), original);
+    }
+
+    #[test]
+    fn csrf_auth_required_message_fits_remedy_in_narrow_usage_summary() {
+        let message = csrf_auth_required_message(32859);
+        let remedy = message.split(" (").next().unwrap();
+        assert!(
+            remedy.chars().count() <= 49,
+            "remedy exceeds narrow two-column summary width: {remedy:?}"
+        );
+        assert!(remedy.contains("ANTIGRAVITY_CSRF_TOKEN"), "{remedy:?}");
+    }
+
+    // ── Direct Code Assist fallback ──
+
+    /// A `retrieveUserQuotaSummary` answer as Code Assist sends it: no
+    /// `response` envelope, a description per group, and both windows.
+    const DIRECT_SUMMARY: &str = r#"{"description":"Quota","groups":[{"displayName":"Gemini Models","description":"Models within this group: Gemini 3.8 Flash","buckets":[{"window":"weekly","displayName":"Weekly Limit Remaining","remainingFraction":0.4,"resetTime":"2026-11-21T22:51:03Z"},{"window":"5h","displayName":"Five Hour Limit Remaining","remainingFraction":1,"resetTime":"2026-11-16T22:39:59Z"}]},{"displayName":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, GPT-OSS 120B","buckets":[{"window":"weekly","displayName":"Weekly Limit Remaining","remainingFraction":0.25,"resetTime":"2026-11-21T10:40:05Z"}]}]}"#;
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-11-16T17:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn saved_sign_in(access_token: &str, expiry: &str) -> String {
+        serde_json::json!({
+            "token": {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "refresh_token": "refresh",
+                "expiry": expiry,
+            },
+            "auth_method": "consumer",
+            "id_token_email": "user@example.com",
+        })
+        .to_string()
+    }
+
+    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn saved_token_is_used_only_while_it_has_a_minute_left() {
+        let valid = saved_sign_in("access", "2026-11-16T14:30:00.123456-03:00");
+        assert_eq!(
+            usable_access_token(&valid, now()).as_deref(),
+            Some("access")
+        );
+
+        let in_margin = saved_sign_in("access", "2026-11-16T17:00:30Z");
+        assert_eq!(usable_access_token(&in_margin, now()), None);
+
+        let expired = saved_sign_in("access", "2026-11-16T16:00:00Z");
+        assert_eq!(usable_access_token(&expired, now()), None);
+    }
+
+    #[test]
+    fn a_saved_sign_in_without_a_usable_token_gives_none() {
+        let empty = saved_sign_in("", "2026-11-16T18:00:00Z");
+        let no_expiry = r#"{"token":{"access_token":"access"}}"#;
+        let bad_expiry = saved_sign_in("access", "tomorrow");
+        for saved in [
+            empty.as_str(),
+            no_expiry,
+            bad_expiry.as_str(),
+            "{}",
+            "not json",
+            "",
+        ] {
+            assert_eq!(usable_access_token(saved, now()), None, "{saved}");
+        }
+    }
+
+    #[test]
+    fn go_keyring_values_are_decoded() {
+        use base64::Engine;
+        let saved = saved_sign_in("access", "2026-11-16T18:00:00Z");
+        let encoded = format!(
+            "go-keyring-base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(&saved)
+        );
+        assert_eq!(decode_go_keyring(&encoded).as_deref(), Some(saved.as_str()));
+        assert_eq!(decode_go_keyring(&saved).as_deref(), Some(saved.as_str()));
+        assert_eq!(decode_go_keyring("go-keyring-base64:%%%"), None);
+    }
+
+    #[test]
+    #[serial]
+    fn the_token_file_in_the_app_data_dir_is_read() {
+        let dir = TempDir::new().unwrap();
+        let expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        std::fs::write(
+            dir.path().join(TOKEN_FILE),
+            saved_sign_in("from-file", &expiry),
+        )
+        .unwrap();
+        let mut env = EnvGuard::capture(&["ANTIGRAVITY_APP_DATA_DIR"]);
+        env.set("ANTIGRAVITY_APP_DATA_DIR", dir.path());
+
+        assert_eq!(saved_access_token().as_deref(), Some("from-file"));
+    }
+
+    #[test]
+    #[serial]
+    fn code_assist_regression_does_not_switch_from_selected_app_data_dir() {
+        let home = TempDir::new().unwrap();
+        let selected = TempDir::new().unwrap();
+        let default = home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&default).unwrap();
+        let expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let personal = saved_sign_in("personal", &expiry);
+        let work = saved_sign_in("work", "2026-01-01T00:00:00Z")
+            .replace("user@example.com", "work@example.com");
+        std::fs::write(default.join(TOKEN_FILE), personal).unwrap();
+        std::fs::write(selected.path().join(TOKEN_FILE), work).unwrap();
+        let mut env = EnvGuard::capture(&HOME_ENV_KEYS);
+        env.set("HOME", home.path());
+        env.set("USERPROFILE", home.path());
+        env.set("ANTIGRAVITY_APP_DATA_DIR", selected.path());
+
+        assert_eq!(saved_access_token(), None);
+        std::fs::remove_file(selected.path().join(TOKEN_FILE)).unwrap();
+        assert_eq!(saved_access_token(), None);
+
+        env.remove("ANTIGRAVITY_APP_DATA_DIR");
+        assert_eq!(saved_access_token().as_deref(), Some("personal"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial]
+    fn code_assist_regression_keychain_selects_the_antigravity_account() {
+        let directory = TempDir::new().unwrap();
+        stub_executable(
+            &directory,
+            "security",
+            r#"
+if [ "$*" = 'find-generic-password -s gemini -a antigravity -w' ]; then
+    printf '%s' 'antigravity token'
+elif [ "$*" = 'find-generic-password -s gemini -w' ]; then
+    printf '%s' 'another Gemini tool token'
+else
+    exit 1
+fi
+"#,
+        );
+        let mut env = EnvGuard::capture(&["PATH"]);
+        env.set("PATH", directory.path());
+
+        assert_eq!(keychain_sign_in().as_deref(), Some("antigravity token"));
+    }
+
+    #[test]
+    fn the_user_agent_names_the_desktop_app_in_go_platform_names() {
+        let agent = antigravity_user_agent();
+        let platform = agent
+            .strip_prefix(&format!("antigravity/{ANTIGRAVITY_DESKTOP_VERSION} "))
+            .expect("the desktop app's name and version come first");
+        let (os, arch) = platform.split_once('/').expect("<goos>/<goarch>");
+        assert!(!os.is_empty() && !arch.is_empty(), "{agent}");
+        assert_ne!(os, "macos", "Go calls macOS darwin");
+        assert!(
+            !["x86_64", "aarch64"].contains(&arch),
+            "Go arch names: {agent}"
+        );
+    }
+
+    #[test]
+    fn direct_quota_reads_the_project_then_the_summary() {
+        let (base, seen) = spawn_server(|path, _calls| {
+            if path.ends_with(":loadCodeAssist") {
+                (
+                    200,
+                    r#"{"cloudaicompanionProject":"project-1"}"#.to_string(),
+                )
+            } else {
+                (200, DIRECT_SUMMARY.to_string())
+            }
+        });
+        let base = format!("{base}/v1internal");
+
+        let summary = run(fetch_direct_quota(&base, &base, "access")).unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Seen {
+                    request: "POST /v1internal:loadCodeAssist".to_string(),
+                    bearer: Some("access".to_string()),
+                },
+                Seen {
+                    request: "POST /v1internal:retrieveUserQuotaSummary".to_string(),
+                    bearer: Some("access".to_string()),
+                },
+            ]
+        );
+        let outputs: Vec<UsageOutput> = summary.groups.into_iter().map(output_for_group).collect();
+        let labels: Vec<_> = outputs
+            .iter()
+            .map(|output| output.account.as_ref().unwrap().label.as_deref().unwrap())
+            .collect();
+        assert_eq!(labels, ["Gemini Models", "Claude and GPT models"]);
+        assert_eq!(outputs[0].metrics.len(), 2);
+        assert_eq!(outputs[0].metrics[0].label, "weekly");
+        assert!((outputs[0].metrics[0].used_percent - 60.0).abs() < 1e-6);
+        assert!((outputs[1].metrics[0].used_percent - 75.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direct_quota_without_a_project_never_asks_for_the_summary() {
+        let (base, seen) = spawn_server(|_path, _calls| (200, "{}".to_string()));
+        let base = format!("{base}/v1internal");
+
+        let error = run(fetch_direct_quota(&base, &base, "access")).unwrap_err();
+
+        assert!(error.to_string().contains("no project"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_direct_call_is_an_error_not_a_reading() {
+        let (base, seen) = spawn_server(|path, _calls| {
+            if path.ends_with(":loadCodeAssist") {
+                (
+                    200,
+                    r#"{"cloudaicompanionProject":"project-1"}"#.to_string(),
+                )
+            } else {
+                (403, r#"{"error":{"code":403}}"#.to_string())
+            }
+        });
+        let base = format!("{base}/v1internal");
+
+        let error = run(fetch_direct_quota(&base, &base, "access")).unwrap_err();
+
+        assert!(error.to_string().contains("403"), "{error}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }
