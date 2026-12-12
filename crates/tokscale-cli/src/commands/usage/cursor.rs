@@ -1656,7 +1656,7 @@ mod tests {
                 Some(same_subject.as_str()),
                 false,
                 Some("INCLUDED_USAGE_PERIOD_WEEKLY"),
-                true,
+                false,
             ),
             (
                 Some(same_subject.as_str()),
@@ -1675,6 +1675,16 @@ mod tests {
             (Some("opaque-cursor-token"), true, None, false),
             (None, true, Some("INCLUDED_USAGE_PERIOD_WEEKLY"), false),
         ];
+        let legacy =
+            parse_sand_usage(&json!({"hasNonZeroIncludedLimit": true, "usagePercent": 25}))
+                .unwrap()
+                .unwrap();
+        assert!(pool_on_cursor_card(
+            Some(same_subject.as_str()),
+            &account,
+            &plan(Some("INCLUDED_USAGE_PERIOD_WEEKLY")),
+            &legacy,
+        ));
         for (cursor, unified, period, omitted) in cases {
             assert_eq!(
                 pool_on_cursor_card(cursor, &account, &plan(period), &sand(unified)),

@@ -13406,11 +13406,15 @@ mod tests {
     }
 
     #[test]
-    fn pre_context_generic_shard_loads_except_where_a_reparse_adds_context() {
+    fn pre_context_generic_shard_loads_only_for_compatible_formats() {
         let dir = TempDir::new().unwrap();
         let source = write_temp_file(b"{}\n");
         let shard = dir.path().join("generic.bin");
-        for (client, reparses) in [(ClientId::Gemini, false), (ClientId::Codex, true)] {
+        for (client, reparses) in [
+            (ClientId::Amp, false),
+            (ClientId::Gemini, true),
+            (ClientId::Codex, true),
+        ] {
             let identity = CacheIdentity::for_client(client);
             let entry = test_entry(identity, source.path(), "session");
             write_envelope(&shard, identity, CACHE_FORMAT_VERSION, &vec![&entry]);
@@ -13418,7 +13422,7 @@ mod tests {
             match read_shard(&shard, identity) {
                 ShardReadStatus::Stale => assert!(reparses, "{client:?} must keep its cache"),
                 ShardReadStatus::Loaded(entries) => {
-                    assert!(!reparses, "{client:?} must reparse to acquire context");
+                    assert!(!reparses, "{client:?} must reparse the old generic format");
                     assert_eq!(entries[0].messages, entry.messages);
                     assert_eq!(
                         entries[0].messages[0].session_context,

@@ -325,14 +325,6 @@ fn codex_store_path() -> PathBuf {
     crate::paths::get_config_dir().join("codex-credentials.json")
 }
 
-#[cfg(test)]
-fn codex_store_path_in_home(home_dir: &Path) -> PathBuf {
-    home_dir
-        .join(".config")
-        .join("tokscale")
-        .join("codex-credentials.json")
-}
-
 #[derive(Debug, Clone)]
 struct CodexAccountStore {
     path: PathBuf,
@@ -347,11 +339,6 @@ impl CodexAccountStore {
 
     fn at_path(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
-    }
-
-    #[cfg(test)]
-    fn in_home(home_dir: &Path) -> Self {
-        Self::at_path(codex_store_path_in_home(home_dir))
     }
 
     fn path(&self) -> &Path {
@@ -739,11 +726,6 @@ pub fn load_credentials_store() -> Option<CodexCredentialsStore> {
 }
 
 #[cfg(test)]
-fn load_credentials_store_from_home(home_dir: &Path) -> Option<CodexCredentialsStore> {
-    CodexAccountStore::in_home(home_dir).read()
-}
-
-#[cfg(test)]
 fn load_credentials_store_from_path(path: &Path) -> Option<CodexCredentialsStore> {
     CodexAccountStore::at_path(path).read()
 }
@@ -799,11 +781,6 @@ fn bail_on_unknown_store_version(path: &Path, content: &str) -> Result<()> {
         .into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-fn save_credentials_store_in_home(home_dir: &Path, store: &CodexCredentialsStore) -> Result<()> {
-    CodexAccountStore::in_home(home_dir).save(store)
 }
 
 #[cfg(test)]
