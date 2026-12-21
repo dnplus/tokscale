@@ -167,6 +167,50 @@ mod tests {
     }
 
     #[test]
+    fn desktop_quota_uses_enabled_cli_providers_and_preserves_stale_reports() {
+        const CHILD: &str = "TOKSCALE_DESKTOP_WARP_TEST";
+        let providers =
+            super::super::usage_providers(super::super::Fetch::Multi(crate::codex::fetch_all));
+        if std::env::var_os(CHILD).is_some() {
+            let disabled = super::super::disabled_provider_ids();
+            assert!(providers
+                .iter()
+                .all(|(id, ..)| *id == "warp" || disabled.contains(*id)));
+            let report = crate::desktop_quota_report();
+            assert_eq!(report.outputs.len(), 1);
+            assert_eq!(report.outputs[0].provider, PROVIDER);
+            assert!(report.outputs[0].freshness.as_ref().unwrap().stale);
+            assert_eq!(
+                report.diagnostics[0].severity,
+                UsageFetchDiagnosticSeverity::Warning
+            );
+            let rows = crate::desktop_quota();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].provider, PROVIDER);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let disabled: Vec<_> = providers
+            .into_iter()
+            .map(|(id, ..)| id)
+            .filter(|id| *id != "warp")
+            .collect();
+        let settings = serde_json::json!({"usage": {"disabledProviders": disabled}});
+        std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+        let cache = dir.path().join("warp-cache");
+        std::fs::create_dir(&cache).unwrap();
+        write_cache(&cache.join("usage.json"), "2020-01-01T00:00:00Z");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("desktop_quota_uses_enabled_cli_providers_and_preserves_stale_reports")
+            .env("TOKSCALE_CONFIG_DIR", dir.path())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn cache_age_selects_updated_or_cached_with_sync_time() {
         let temp = tempfile::TempDir::new().unwrap();
         let path = temp.path().join("usage.json");

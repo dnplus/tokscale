@@ -4,5 +4,5 @@ pub mod codex_activity;
 pub mod config;
 pub mod import;
 pub mod report;
-pub mod usage;
+pub use tokscale_cli::usage;
 pub mod wrapped;

@@ -1,10 +1,7 @@
-mod amp;
-mod antigravity;
 mod auth;
 mod capy;
 mod client_diagnostics;
 mod commands;
-mod cursor;
 mod device;
 mod devin_cloud;
 mod embedded_quota;
@@ -18,7 +15,6 @@ mod submit_compat;
 mod trae;
 mod tui;
 mod ui_glyphs;
-mod warp;
 
 use crate::tui::client_ui;
 use crate::ui_glyphs::Glyphs;
@@ -30,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tokscale_cli::{amp, antigravity, cursor, warp};
 use tui::Tab;
 
 #[derive(Parser)]

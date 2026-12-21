@@ -1,14 +1,27 @@
-use tokscale_core::paths;
+pub mod amp;
+pub mod antigravity;
+pub mod cursor;
+mod paths;
+mod process_liveness;
+pub mod subprocess;
+pub mod warp;
 
-#[path = "commands/usage/claude.rs"]
-pub mod claude;
-#[path = "commands/usage/codex.rs"]
-pub mod codex;
-#[path = "commands/usage/helpers.rs"]
-pub mod helpers;
-#[cfg(test)]
-#[path = "commands/usage/test_server.rs"]
-mod test_server;
+#[allow(dead_code)]
+mod tui {
+    pub mod glyph_probe;
+    pub mod i18n;
+    pub mod settings;
+    pub mod themes;
+}
+#[allow(dead_code)]
+mod ui_glyphs;
+
+mod commands {
+    pub mod usage;
+}
+pub use commands::usage;
+
+pub use usage::{claude, codex, helpers};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UsageMetric {
@@ -313,13 +326,31 @@ impl UsageOutput {
     }
 }
 
+pub fn desktop_quota_report() -> UsageFetchReport {
+    usage::fetch_all_report_with_intent(UsageFetchIntent::CliReadOnly)
+}
+
 pub fn desktop_quota() -> Vec<UsageOutput> {
-    let mut outputs = Vec::new();
-    if codex::has_credentials() {
-        outputs.extend(codex::fetch_all_report().outputs);
-    }
-    if claude::has_credentials() {
-        outputs.extend(claude::fetch_report().outputs);
-    }
-    outputs
+    desktop_quota_report().outputs
+}
+
+/// A contended `LockFileEx` on Windows fails with `ERROR_LOCK_VIOLATION`,
+/// which `std` leaves uncategorised instead of mapping to `WouldBlock`.
+///
+/// Deliberately not behind `cfg(windows)`: the bug this guards against only
+/// reproduces on a platform CI does not run, so keeping the constant
+/// unconditional is what lets the classification be unit-tested at all. No
+/// Unix `flock` failure uses errno 33, so matching it everywhere cannot
+/// disguise a genuine error as contention.
+const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// Whether `err` means "another process already holds this lock" rather than a
+/// real I/O failure.
+///
+/// Only `WouldBlock` used to count, so on Windows a second scheduled run hit
+/// the error arm and the caller's `unwrap` panicked — a run that found another
+/// already in progress failed instead of stepping aside.
+pub fn is_lock_contention(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err.raw_os_error() == Some(WINDOWS_ERROR_LOCK_VIOLATION)
 }

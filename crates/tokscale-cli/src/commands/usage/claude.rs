@@ -972,7 +972,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use crate::test_server::{spawn_server, Seen};
+    use crate::commands::usage::test_server::{spawn_server, Seen};
 
     fn assert_request_timeout(partial_body: bool) {
         use std::io::{Read, Write};

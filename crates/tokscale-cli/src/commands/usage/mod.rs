@@ -2,12 +2,15 @@
 
 mod amp;
 pub mod antigravity;
+pub mod claude;
+pub mod codex;
 mod colab;
 mod copilot;
 mod cursor;
 mod devin;
 mod factory;
 mod grok;
+pub mod helpers;
 mod kimi;
 mod last_known;
 mod minimax;
@@ -21,7 +24,11 @@ mod zai;
 
 use anyhow::Result;
 
-pub use tokscale_cli::*;
+pub use crate::{
+    UsageAccount, UsageCreditStatus, UsageFetchDiagnostic, UsageFetchDiagnosticKind,
+    UsageFetchDiagnosticSeverity, UsageFetchIntent, UsageFetchReport, UsageFreshness, UsageMetric,
+    UsageOutput, UsageResetCredit, UsageResetCredits, UsageSpendControl,
+};
 
 // ── Cache ──
 

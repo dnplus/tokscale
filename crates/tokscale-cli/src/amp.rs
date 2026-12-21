@@ -153,7 +153,7 @@ pub(crate) fn run_amp(binary: &Path, args: &[&str], timeout: Duration) -> Result
     let mut cmd = Command::new(binary);
     // A logged-out CLI must fail instead of waiting on an interactive prompt.
     cmd.args(args).stdin(Stdio::null());
-    let output = crate::commands::report::run_command_with_timeout(cmd, timeout, None)
+    let output = crate::subprocess::run_command_with_timeout(cmd, timeout, None)
         .with_context(|| format!("`amp {}` failed", args.join(" ")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -256,7 +256,7 @@ fn lock_sync_transaction(file: std::fs::File, deadline: Instant) -> std::io::Res
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(file),
-            Err(error) if crate::commands::autosubmit::is_lock_contention(&error) => {
+            Err(error) if crate::is_lock_contention(&error) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(std::io::Error::new(

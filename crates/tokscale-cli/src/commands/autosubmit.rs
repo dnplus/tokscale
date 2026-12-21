@@ -689,25 +689,7 @@ pub fn submit_filters(
     (clients, since, until, year)
 }
 
-/// A contended `LockFileEx` on Windows fails with `ERROR_LOCK_VIOLATION`,
-/// which `std` leaves uncategorised instead of mapping to `WouldBlock`.
-///
-/// Deliberately not behind `cfg(windows)`: the bug this guards against only
-/// reproduces on a platform CI does not run, so keeping the constant
-/// unconditional is what lets the classification be unit-tested at all. No
-/// Unix `flock` failure uses errno 33, so matching it everywhere cannot
-/// disguise a genuine error as contention.
-const WINDOWS_ERROR_LOCK_VIOLATION: i32 = 33;
-
-/// Whether `err` means "another process already holds this lock" rather than a
-/// real I/O failure.
-///
-/// Only `WouldBlock` used to count, so on Windows a second scheduled run hit
-/// the error arm and the caller's `unwrap` panicked — a run that found another
-/// already in progress failed instead of stepping aside.
-pub(crate) fn is_lock_contention(err: &std::io::Error) -> bool {
-    err.kind() == ErrorKind::WouldBlock || err.raw_os_error() == Some(WINDOWS_ERROR_LOCK_VIOLATION)
-}
+pub(crate) use tokscale_cli::is_lock_contention;
 
 pub fn try_acquire_run_lock() -> Result<Option<AutosubmitRunLock>> {
     let path = autosubmit_lock_path()?;
@@ -3345,9 +3327,7 @@ done
         // contention — that is the contract `try_acquire_run_lock` relies on.
         assert!(is_lock_contention(&fs2::lock_contended_error()));
 
-        assert!(is_lock_contention(&std::io::Error::from_raw_os_error(
-            WINDOWS_ERROR_LOCK_VIOLATION
-        )));
+        assert!(is_lock_contention(&std::io::Error::from_raw_os_error(33)));
         assert!(is_lock_contention(&std::io::Error::from(
             ErrorKind::WouldBlock
         )));

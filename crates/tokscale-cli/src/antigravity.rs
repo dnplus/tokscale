@@ -722,7 +722,7 @@ impl CacheOperationLockGuard {
 
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(err) if crate::commands::autosubmit::is_lock_contention(&err) => {
+            Err(err) if crate::is_lock_contention(&err) => {
                 anyhow::bail!("Another tokscale {operation} is in progress; aborting")
             }
             Err(err) => Err(anyhow::Error::new(err)
@@ -786,7 +786,7 @@ impl SyncLockGuard {
 
         match os_file.try_lock_exclusive() {
             Ok(()) => {}
-            Err(err) if crate::commands::autosubmit::is_lock_contention(&err) => {
+            Err(err) if crate::is_lock_contention(&err) => {
                 // Name the owner when the recorded pid is still alive. A pid
                 // left by a crashed run would only mislead, and the lock is
                 // already ours to wait on either way.
