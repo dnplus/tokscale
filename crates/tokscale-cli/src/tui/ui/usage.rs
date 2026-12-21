@@ -2598,6 +2598,9 @@ fn usage_row_view<'a>(app: &App, output: &'a UsageOutput) -> UsageRowView<'a> {
 
 fn metric_summary(lang: TuiLanguage, output: &UsageOutput, glyphs: Glyphs) -> String {
     let spaced_separator = format!(" {} ", glyphs.compact_separator);
+    if let Some(units) = output.compute_units() {
+        return format!("{:.2} CU", units.balance);
+    }
     if output.metrics.is_empty() {
         return tr(lang, MessageKey::UsageNoLimits).to_string();
     }
@@ -3118,6 +3121,9 @@ fn reset_bank_summary(lang: TuiLanguage, outputs: &[UsageOutput], glyphs: Glyphs
 fn credits_status_line(output: &UsageOutput, glyphs: Glyphs) -> Option<String> {
     let spaced_separator = format!(" {} ", glyphs.compact_separator);
     let mut parts = Vec::new();
+    if let Some(units) = output.compute_units() {
+        return Some(units.summary());
+    }
     if let Some(credits) = &output.credit_status {
         if let Some(balance) = credits.balance.as_deref() {
             parts.push(format!("API credits {balance}"));
@@ -3581,9 +3587,31 @@ mod tests {
     }
 
     #[test]
+    fn colab_shows_an_absolute_balance_without_a_percentage() {
+        let mut row = output("Colab", None);
+        row.metrics.clear();
+        row.credit_status = Some(
+            serde_json::from_value(
+                serde_json::json!({"compute_units":{"balance":309.3,"active_runtimes":0}}),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            metric_summary(TuiLanguage::En, &row, Glyphs::ascii_safe()),
+            "309.30 CU"
+        );
+        assert_eq!(
+            credits_status_line(&row, Glyphs::ascii_safe()).unwrap(),
+            "309.30 CU · 0 active"
+        );
+        assert_eq!(readiness_status(&row), UsageReadiness::Unknown);
+    }
+
+    #[test]
     fn usage_credit_status_uses_user_facing_copy() {
         let mut output = output("Codex", None);
         output.credit_status = Some(UsageCreditStatus {
+            compute_units: None,
             balance: Some("0".to_string()),
             has_credits: Some(false),
             unlimited: Some(false),

@@ -3,7 +3,7 @@ use chrono::{NaiveDateTime, Utc};
 use serde_json::Value;
 use std::path::PathBuf;
 
-use super::{UsageMetric, UsageOutput};
+use crate::{ComputeUnits, UsageCreditStatus, UsageOutput};
 
 fn token_path() -> Option<PathBuf> {
     std::env::var_os("TOKSCALE_COLAB_TOKEN_PATH")
@@ -36,24 +36,15 @@ fn parse_usage(body: &str) -> Result<Value> {
         .context("Invalid Colab usage response")
 }
 
-fn build_metrics(doc: &Value) -> Result<Vec<UsageMetric>> {
-    let balance = number(doc, "currentBalance")
-        .context("Colab response is missing a valid compute-unit balance")?;
-    let metric = |label: &str, value: String| UsageMetric {
-        label: label.to_string(),
-        used_percent: 0.0,
-        remaining_percent: 100.0,
-        remaining_label: Some(value),
-        resets_at: None,
-    };
-    let mut metrics = vec![metric("Compute units", format!("{balance:.2} CU left"))];
-    if let Some(rate) = number(doc, "consumptionRateHourly").filter(|n| *n > 0.0) {
-        metrics.push(metric("Burn rate", format!("{rate:.2} CU/hr")));
-    }
-    if let Some(count) = number(doc, "assignmentsCount") {
-        metrics.push(metric("Runtimes", format!("{count:.0} active")));
-    }
-    Ok(metrics)
+fn compute_units(doc: &Value) -> Result<ComputeUnits> {
+    Ok(ComputeUnits {
+        balance: number(doc, "currentBalance")
+            .context("Colab response is missing a valid compute-unit balance")?,
+        consumption_rate_hourly: number(doc, "consumptionRateHourly"),
+        active_runtimes: doc
+            .get("assignmentsCount")
+            .and_then(|n| n.as_u64().or_else(|| n.as_str()?.trim().parse().ok())),
+    })
 }
 
 fn expired(doc: &Value) -> bool {
@@ -140,7 +131,7 @@ async fn fetch_with(doc: &Value, base: &str) -> Result<UsageOutput> {
             response.status()
         );
     }
-    let metrics = build_metrics(&parse_usage(&response.text().await?)?)?;
+    let units = compute_units(&parse_usage(&response.text().await?)?)?;
     Ok(UsageOutput {
         freshness: None,
         provider: "Colab".to_string(),
@@ -148,9 +139,12 @@ async fn fetch_with(doc: &Value, base: &str) -> Result<UsageOutput> {
         credential_source: None,
         plan: None,
         email: None,
-        metrics,
+        metrics: Vec::new(),
         reset_credits: None,
-        credit_status: None,
+        credit_status: Some(UsageCreditStatus {
+            compute_units: Some(units),
+            ..Default::default()
+        }),
         spend_control: None,
     })
 }
@@ -179,25 +173,15 @@ mod tests {
     fn colab_xssi_and_metrics() {
         for prefix in ["", ")]}'", ")]}'\n"] {
             let doc = parse_usage(&format!("{prefix}{}", json!({"currentBalance":"200.25", "consumptionRateHourly":1.23,"assignmentsCount":"2","extra":true}))).unwrap();
-            let metrics = build_metrics(&doc).unwrap();
-            assert_eq!(
-                metrics[0].remaining_label.as_deref(),
-                Some("200.25 CU left")
-            );
-            assert!(metrics
-                .iter()
-                .all(|m| m.used_percent == 0.0 && m.remaining_percent == 100.0));
-            assert_eq!(metrics[1].remaining_label.as_deref(), Some("1.23 CU/hr"));
-            assert_eq!(metrics[2].remaining_label.as_deref(), Some("2 active"));
+            let units = compute_units(&doc).unwrap();
+            assert_eq!(units.summary(), "200.25 CU · 1.23 CU/hr · 2 active");
         }
-        assert!(build_metrics(&json!({"currentBalance":"NaN"})).is_err());
+        assert!(compute_units(&json!({"currentBalance":"NaN"})).is_err());
         assert!(parse_usage(")]}'not json").is_err());
-        assert_eq!(
-            build_metrics(&json!({"currentBalance":0,"consumptionRateHourly":0}))
-                .unwrap()
-                .len(),
-            1
-        );
+        for balance in [0.0, 309.30, 1800.50] {
+            let units = compute_units(&json!({"currentBalance":balance})).unwrap();
+            assert_eq!(units.summary(), format!("{balance:.2} CU"));
+        }
     }
 
     #[test]
@@ -232,6 +216,18 @@ mod tests {
             .unwrap();
         let output = rt.block_on(fetch_with(&doc, &base)).unwrap();
         assert_eq!(output.provider, "Colab");
+        assert!(output.metrics.is_empty());
+        assert_eq!(output.compute_units().unwrap().balance, 200.0);
+        let json = serde_json::to_string(&output).unwrap();
+        assert!(!json.contains("remaining_percent"));
+        assert_eq!(
+            serde_json::from_str::<UsageOutput>(&json)
+                .unwrap()
+                .compute_units()
+                .unwrap()
+                .balance,
+            200.0
+        );
         let log = seen.lock().unwrap();
         assert_eq!(log.len(), 3);
         assert_eq!(log[0].bearer.as_deref(), Some("old"));

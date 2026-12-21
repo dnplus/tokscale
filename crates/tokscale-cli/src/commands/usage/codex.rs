@@ -1474,6 +1474,7 @@ async fn fetch_with_auth_async(
     let credit_status = resp
         .credits
         .map(|credits| UsageCreditStatus {
+            compute_units: None,
             balance: json_scalar_string(credits.balance),
             has_credits: credits.has_credits,
             unlimited: credits.unlimited,
@@ -2346,6 +2347,7 @@ mod tests {
         };
         let with_credits = UsageOutput {
             credit_status: Some(UsageCreditStatus {
+                compute_units: None,
                 balance: Some("0".into()),
                 has_credits: Some(false),
                 unlimited: None,

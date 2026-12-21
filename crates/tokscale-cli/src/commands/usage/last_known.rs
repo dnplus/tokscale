@@ -60,7 +60,10 @@ fn last_known(entry: &UsageOutput, now: u64) -> Option<UsageOutput> {
                 .is_ok_and(|reset| reset.timestamp() > now as i64)
         })
     });
-    if output.metrics.is_empty() {
+    if output.provider == "Colab" && output.compute_units().is_none() {
+        return None;
+    }
+    if output.metrics.is_empty() && output.compute_units().is_none() {
         return None;
     }
     output.freshness = Some(UsageFreshness {
@@ -296,6 +299,38 @@ mod tests {
         let mut later = report(vec![], vec![failure("Codex", Some("other"))]);
         apply(Some(&path), &mut later, T0 + 60);
         assert!(later.outputs.is_empty());
+    }
+
+    #[test]
+    fn colab_restores_units_but_never_the_legacy_full_bar() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(FILE);
+        let mut row = card("Colab", None, LATER);
+        row.metrics[0].remaining_percent = 100.0;
+        row.metrics[0].resets_at = None;
+        apply(Some(&path), &mut report(vec![row.clone()], vec![]), T0);
+        let failed = || report(vec![], vec![failure("Colab", None)]);
+        let mut legacy = failed();
+        apply(Some(&path), &mut legacy, T0 + 1);
+        assert!(legacy.outputs.is_empty());
+
+        row.metrics.clear();
+        row.credit_status = Some(
+            serde_json::from_value(serde_json::json!({"compute_units":{"balance":309.3}})).unwrap(),
+        );
+        apply(Some(&path), &mut report(vec![row], vec![]), T0 + 2);
+        let mut later = failed();
+        apply(Some(&path), &mut later, T0 + 3);
+        let cached = &later.outputs[0];
+        assert_eq!(cached.compute_units().unwrap().balance, 309.3);
+        assert_eq!(
+            cached.freshness,
+            Some(UsageFreshness {
+                fetched_at: T0 + 2,
+                stale: true
+            })
+        );
+        assert!(cached.metrics.is_empty());
     }
 
     #[test]

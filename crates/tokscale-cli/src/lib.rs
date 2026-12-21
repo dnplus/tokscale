@@ -56,7 +56,31 @@ pub struct UsageResetCredit {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ComputeUnits {
+    pub balance: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumption_rate_hourly: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_runtimes: Option<u64>,
+}
+
+impl ComputeUnits {
+    pub fn summary(&self) -> String {
+        let mut text = format!("{:.2} CU", self.balance);
+        if let Some(rate) = self.consumption_rate_hourly {
+            text.push_str(&format!(" · {rate:.2} CU/hr"));
+        }
+        if let Some(count) = self.active_runtimes {
+            text.push_str(&format!(" · {count} active"));
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UsageCreditStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_units: Option<ComputeUnits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +308,10 @@ impl UsageFetchReport {
 }
 
 impl UsageOutput {
+    pub fn compute_units(&self) -> Option<&ComputeUnits> {
+        self.credit_status.as_ref()?.compute_units.as_ref()
+    }
+
     pub fn freshness_label(&self) -> Option<String> {
         let freshness = self.freshness.as_ref()?;
         let updated = i64::try_from(freshness.fetched_at)

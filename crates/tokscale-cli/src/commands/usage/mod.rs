@@ -119,6 +119,9 @@ fn load_startup_cache_at(path: &std::path::Path) -> Option<Vec<UsageOutput>> {
     // Warp's stale flag is computed against its sync time when fetched, so a
     // recached card would keep claiming it is current.
     outputs.retain(|output| {
+        if output.provider == "Colab" {
+            return output.compute_units().is_some();
+        }
         !matches!(
             provider_id_for_label(&output.provider),
             Some("claude" | "warp")
@@ -464,6 +467,13 @@ fn render_light(output: &UsageOutput) {
         output.display_name(),
         width = CARD_WIDTH - 1
     );
+    if let Some(units) = output.compute_units() {
+        let text = truncate(
+            &format!("Compute units {}", units.summary()),
+            CARD_WIDTH - 1,
+        );
+        println!("│ {:<width$}│", text, width = CARD_WIDTH - 1);
+    }
     for m in &output.metrics {
         let rem = m
             .remaining_label

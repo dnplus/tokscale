@@ -25,6 +25,8 @@ struct QuotaPool {
     observed_at: String,
     status: &'static str,
     error: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compute_units: Option<tokscale_cli::ComputeUnits>,
     windows: Vec<QuotaWindow>,
 }
 
@@ -152,12 +154,13 @@ fn from_report(report: &UsageFetchReport, observed_at: &str, device: Option<&str
                 .unwrap_or_else(|| observed_at.into()),
             status: if output.freshness.as_ref().is_some_and(|f| f.stale) {
                 "stale"
-            } else if windows.is_empty() {
+            } else if windows.is_empty() && output.compute_units().is_none() {
                 "unknown"
             } else {
                 "ok"
             },
             error: None,
+            compute_units: output.compute_units().cloned(),
             windows,
         });
     }
@@ -203,6 +206,7 @@ fn from_report(report: &UsageFetchReport, observed_at: &str, device: Option<&str
                 continue;
             }
             pool.status = "error";
+            pool.compute_units = None;
             for window in &mut pool.windows {
                 window.used_percent = None;
                 window.remaining_percent = None;
@@ -224,6 +228,7 @@ fn from_report(report: &UsageFetchReport, observed_at: &str, device: Option<&str
                 observed_at: observed_at.into(),
                 status: "error",
                 error: Some(error),
+                compute_units: None,
                 windows: Vec::new(),
             });
         }
@@ -482,6 +487,21 @@ mod tests {
             pool(&input, Some("dev_one"))[0]["accountId"],
             pool(&input, None)[0]["accountId"]
         );
+    }
+
+    #[test]
+    fn colab_balance_is_not_a_percentage_window() {
+        for balance in [0.0, 309.3] {
+            let row = serde_json::from_value(json!({"provider":"Colab","metrics":[], "credit_status":{"compute_units":{"balance":balance}}})).unwrap();
+            let input = UsageFetchReport::from_outputs(vec![row]);
+            let report =
+                serde_json::to_value(from_report(&input, "2026-10-26T09:00:00Z", Some("fixture")))
+                    .unwrap();
+            let pool = &report["pools"][0];
+            assert_eq!(pool["computeUnits"]["balance"], balance);
+            assert_eq!(pool["windows"], json!([]));
+            assert_eq!(pool["status"], "ok");
+        }
     }
 
     #[test]
